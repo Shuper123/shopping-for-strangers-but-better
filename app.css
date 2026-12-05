@@ -113,6 +113,18 @@ input[type=text]{flex:1}
 .list li[aria-current=true]{border-color:#d29922;box-shadow:0 0 0 1px #d29922}
 .tag{font-size:12px;padding:2px 8px;border-radius:10px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
 .tag.cold{color:var(--cold);border-color:var(--cold)}
+.tag.new{color:var(--accent);border-color:var(--accent);font-weight:700}
+.dialog .card.big{max-width:640px;width:100%;max-height:88vh;overflow:auto}
+.dialog .card.big .stops{margin:10px 0}
+.dialog .card.big .stops li{padding:8px}
+.dialog .card.big .stops li .grow span{font-size:14px}
+details.past{margin-top:14px}
+.pastlist{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.pastrow{display:flex;gap:8px;align-items:center;text-align:left;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:inherit;font:inherit;cursor:pointer}
+.pastrow .grow{flex:1;display:flex;flex-direction:column;gap:2px}
+.list.events li{display:flex;flex-wrap:nowrap;align-items:baseline;gap:10px;font-size:14px;padding:6px 10px}
+.list.events li .note{flex:none;min-width:64px}
+.dialog .card.big > p{margin:6px 0}
 .letter{display:inline-grid;text-decoration:none;place-items:center;min-width:22px;height:22px;padding:0 5px;border-radius:11px;font-size:12px;font-weight:800;color:#111;flex:none}
 .letter.A{background:#ffc83d}.letter.B{background:#8fd3ff}.letter.C{background:#b9f0a0}.letter.D{background:#f5b3e0}
 .linkbtn{background:none;border:0;color:var(--mute);text-decoration:underline;font:inherit;font-size:13px;padding:8px 4px;cursor:pointer;min-height:40px}
