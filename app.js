@@ -30,7 +30,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {} };
+  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [] };
 }
 
 // ---------- small helpers ----------
@@ -1182,7 +1182,16 @@ function render() {
       if (!i) { g.fillStyle = '#fff'; g.font = '700 12px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('1', q.x, q.y + 0.5); }
     });
   }
-  if (state.showCodes && (st === 'codes' || st === 'map')) {
+  const unlOn = st === 'codes' && state.sel.unlOn && state.unl;
+  if (unlOn) {                                       // shelves with no aisle code, boxed so they stand out even zoomed right out
+    state.unl.list.forEach((c, i) => {
+      const a = toScreen(c.r[0], c.r[1]), b = toScreen(c.r[2], c.r[3]), on = i === state.sel.unl, p = 5;
+      const x = a.x - p, y = a.y - p, w = Math.max(10, b.x - a.x + 2 * p), h = Math.max(10, b.y - a.y + 2 * p);
+      g.fillStyle = on ? 'rgba(232,37,26,.35)' : 'rgba(232,37,26,.2)'; g.fillRect(x, y, w, h);
+      g.strokeStyle = '#e8251a'; g.lineWidth = on ? 4 : 2.5; g.strokeRect(x, y, w, h);
+    });
+  }
+  if (state.showCodes && !unlOn && (st === 'codes' || st === 'map')) {
     for (const r of state.marks.codes) {
       const q = toScreen(r.x, r.y);
       if (q.x < -10 || q.y < -10 || q.x > cv.width / d + 10 || q.y > cv.height / d + 10) continue;
@@ -1378,6 +1387,10 @@ function tap(m, screen) {
     rs.forEach((x, k) => { const q = toScreen(x.x, x.y), dd = Math.hypot(q.x - screen.x, q.y - screen.y); if (dd < bd) { bd = dd; best = k; } });
     if (best >= 0) { state.order.open = stopKey(rs[best]); renderPanel(); const li = document.querySelector(`[data-stop="${best}"]`); if (li) li.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
     return;
+  }
+  if (state.tab === 'maps' && state.step === 'codes' && state.sel.unlOn && state.unl) {
+    const pad = 14 / state.view.s, i = state.unl.list.findIndex(c => m.x >= c.r[0] - pad && m.x <= c.r[2] + pad && m.y >= c.r[1] - pad && m.y <= c.r[3] + pad);
+    if (i >= 0) { state.sel.unl = i; state.sel.code = null; renderPanel(); draw(); return; }
   }
   if (state.tab === 'maps' && (state.step === 'codes' || state.step === 'map')) {
     let best = null, bd = 18;
@@ -2470,7 +2483,44 @@ function panelCodes() {
     el('div', { cls: 'row' },
       m.review.length ? el('button', { cls: 'btn' + (state.mode === 'place' ? ' on' : ''), text: state.mode === 'place' ? `Placing ${state.sel.place || ''}` : `Place ${m.review[0]}`, on: { click: () => setMode('place', { place: m.review[0], queue: true }) } }) : null,
       partly.length ? el('button', { cls: 'btn alt', text: `Check ${partly[0].c}`, on: { click: () => { const r = partly[0]; state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }) : null));
-  if (!m.review.length && !partly.length && !sc) out.push(el('p', { text: 'Every code the reader found is on the map. Red dots were read, blue ones you placed. Tap a dot to move or rename it.' }));
+  if (!m.review.length && !partly.length && !sc && !state.sel.unlOn) out.push(el('p', { text: 'Every code the reader found is on the map. Red dots were read, blue ones you placed. Tap a dot to move or rename it.' }));
+  const unl = !m.review.length && !sc ? unlList() : [];
+  if (unl.length || state.sel.unlOn) {
+    const n = unl.length, i = state.sel.unl;
+    const dismiss = keys => { pushUndo(); m.notAisles = [...(m.notAisles || []), ...keys]; state.sel.unl = null; afterChange(); };
+    if (!n) { state.sel.unlOn = false; state.sel.unl = null; }
+    else if (!state.sel.unlOn) out.push(el('div', { cls: 'todo' },
+      el('p', {}, el('b', { text: `${n} long shel${n === 1 ? 'f has' : 'ves have'} no aisle code.` }), ' Some may be aisles the reader missed, like the last one in a run.'),
+      el('button', { cls: 'btn alt', text: 'Show them on the map', on: { click: () => { state.sel.unlOn = true; state.sel.unl = null; renderPanel(); fit(); } } })));
+    else if (i == null || !unl[i]) out.push(el('div', { cls: 'card tight current' },
+      el('p', { text: `${n} shel${n === 1 ? 'f' : 'ves'} with no aisle code ${n === 1 ? 'is' : 'are'} boxed in red. Tap one that's an aisle to name it.` }),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn small', text: 'One by one', on: { click: () => { state.sel.unl = 0; showRect(unl[0].r, 0.5); renderPanel(); } } }),
+        el('button', { cls: 'btn alt small', text: 'None are aisles', on: { click: () => dismiss(unl.map(c => c.key)) } }),
+        el('button', { cls: 'btn alt small', text: 'Hide', on: { click: () => { state.sel.unlOn = false; renderPanel(); draw(); } } }))));
+    else {
+      const c = unl[i], nameIn = el('input', { type: 'text', placeholder: 'Its code, like A29', 'aria-label': 'Aisle code for this shelf', autocapitalize: 'characters', size: 10 });
+      const next = () => { state.sel.unl = i + 1 < n ? i + 1 : null; if (state.sel.unl != null) showRect(unl[state.sel.unl].r, 0.5); renderPanel(); draw(); };
+      const add = () => {
+        const v = nameIn.value.trim().toUpperCase();
+        if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+        const k = num(v), code = pre(v) + (k % 2 ? k : k - 1);
+        if (codeOf(code)) { flash(`${code} is already on the map`); return; }
+        addCodeAt(code, { x: (c.r[0] + c.r[2]) / 2, y: (c.r[1] + c.r[3]) / 2 });
+        flash(`${code} added${code !== v ? ` (${v} is its back)` : ''}`);
+        const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5);
+        afterChange();
+      };
+      nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
+      if (state.sel.shownUnl !== c.key) { state.sel.shownUnl = c.key; requestAnimationFrame(() => showRect(c.r, 0.5)); }
+      out.push(el('div', { cls: 'card tight current' },
+        el('p', {}, el('b', { text: `Shelf ${i + 1} of ${n} with no code.` }), ' If it is an aisle, type its code.'),
+        el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn small', text: 'Add', on: { click: add } })),
+        el('div', { cls: 'links' },
+          el('button', { cls: 'linkbtn', text: 'Not an aisle', on: { click: () => { const k = c.key; pushUndo(); m.notAisles = [...(m.notAisles || []), k]; afterChange(); const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5); renderPanel(); draw(); } } }),
+          el('button', { cls: 'linkbtn', text: 'Skip', on: { click: next } }),
+          el('button', { cls: 'linkbtn', text: 'The rest aren\'t aisles', on: { click: () => dismiss(unl.slice(i).map(x => x.key)) } }))));
+    }
+  }
   const quickIn = el('input', { type: 'text', placeholder: 'Missing aisle, like A33', 'aria-label': 'Missing aisle', autocapitalize: 'characters', size: 12 });
   const addQuick = () => {
     const v = quickIn.value.trim().toUpperCase();
@@ -2480,7 +2530,7 @@ function panelCodes() {
     setMode('place', { place: c, queue: false });
   };
   quickIn.addEventListener('keydown', e => { if (e.key === 'Enter') addQuick(); });
-  if (!sc && !m.review.length && !partly.length) out.push(el('div', { cls: 'row' }, quickIn, el('button', { cls: 'btn alt small', text: 'Add and place', on: { click: addQuick } })));
+  if (!sc && !m.review.length && !partly.length && !state.sel.unlOn) out.push(el('div', { cls: 'row' }, quickIn, el('button', { cls: 'btn alt small', text: 'Add and place', on: { click: addQuick } })));
   const find = el('input', { type: 'text', placeholder: 'Like A13', 'aria-label': 'Find a code', autocapitalize: 'characters', size: 8 });
   const doFind = () => { const c = find.value.trim().toUpperCase(), r = codeOf(c); if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
   find.addEventListener('keydown', e => { if (e.key === 'Enter') doFind(); });
@@ -2566,6 +2616,75 @@ function zoneStrips(pitch = shelfPitch()) {
     if (L >= ASK_LEN * pitch && L >= 2 * Math.min(w, h)) out.push({ code, axis: w >= h ? 'h' : 'v', r: [x0 * z.cell, y0 * z.cell, (x1 + 1) * z.cell, (y1 + 1) * z.cell], len: L });
   }
   return out;
+}
+// Long shelves on the map that no aisle code claimed: labels the reader never saw (the last aisle of a run, a letter with
+// only one or two aisles, a label under a button). Found from the map's own pixels at half size, which is plenty.
+function unlabeledShelves() {
+  if (!state.map) return [];
+  isShelf(0, 0);
+  const W = mapPix.w, H = mapPix.h, d = mapPix.d, f = 2, w = Math.floor(W / f), h = Math.floor(H / f), N = w * h;
+  const mask = new Uint8Array(N);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let k = 0;
+    for (let dy = 0; dy < f; dy++) for (let dx = 0; dx < f; dx++) {
+      const p = ((y * f + dy) * W + x * f + dx) * 4, r = d[p], g = d[p + 1], b = d[p + 2], v = (r + g + b) / 3;
+      if (v >= 205 && v <= 236 && Math.max(r, g, b) - Math.min(r, g, b) < 12) k++;
+    }
+    mask[y * w + x] = k >= 2 ? 1 : 0;
+  }
+  const lab = new Int32Array(N), q = new Int32Array(N), found = [];
+  let id = 0;
+  for (let i0 = 0; i0 < N; i0++) {
+    if (!mask[i0] || lab[i0]) continue;
+    id++; let qh = 0, qt = 0, x0 = w, x1 = 0, y0 = h, y1 = 0;
+    q[qt++] = i0; lab[i0] = id;
+    while (qh < qt) {
+      const i = q[qh++], x = i % w, y = (i - x) / w;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (x > 0 && mask[i - 1] && !lab[i - 1]) { lab[i - 1] = id; q[qt++] = i - 1; }
+      if (x < w - 1 && mask[i + 1] && !lab[i + 1]) { lab[i + 1] = id; q[qt++] = i + 1; }
+      if (y > 0 && mask[i - w] && !lab[i - w]) { lab[i - w] = id; q[qt++] = i - w; }
+      if (y < h - 1 && mask[i + w] && !lab[i + w]) { lab[i + w] = id; q[qt++] = i + w; }
+    }
+    found.push({ r: [x0 * f, y0 * f, (x1 + 1) * f, (y1 + 1) * f], n: qt * f * f });
+  }
+  const pitch = shelfPitch(), m = state.marks, pad = 0.3 * pitch;
+  const claimed = [];
+  for (const b of m.blocks) for (const r of Object.values(b.shelves || {})) claimed.push(r);
+  for (const r of Object.values(m.shelfFix || {})) claimed.push(r);
+  const overlap = (a, b) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const no = (m.notAisles || []).map(k => k.split(',').map(Number));
+  const out = [];
+  for (const c of found) {
+    const r = c.r, cw = r[2] - r[0], ch = r[3] - r[1], L = Math.max(cw, ch), T = Math.min(cw, ch);
+    if (L < ASK_LEN * pitch || T > 0.8 * pitch || T < 0.18 * pitch || L < 3 * T || c.n < 0.4 * cw * ch) continue;   // long, narrow, solid, thicker than a wall
+    const area = cw * ch, H = cw >= ch;
+    if (claimed.some(k => overlap(r, k) >= 0.3 * area)) continue;                                         // an aisle code already has it
+    // the far piece of a coded aisle the map draws in two, or a row lined up with one: same line, small gap
+    if (claimed.some(k => {
+      const kH = k[2] - k[0] >= k[3] - k[1]; if (kH !== H) return false;
+      const cross = H ? Math.min(r[3], k[3]) - Math.max(r[1], k[1]) : Math.min(r[2], k[2]) - Math.max(r[0], k[0]);
+      const gap = H ? Math.max(k[0] - r[2], r[0] - k[2]) : Math.max(k[1] - r[3], r[1] - k[3]);
+      return cross >= 0.5 * Math.min(T, H ? k[3] - k[1] : k[2] - k[0]) && gap <= 1.3 * pitch;
+    })) continue;
+    if (m.codes.some(p => p.x >= r[0] - pad && p.x <= r[2] + pad && p.y >= r[1] - pad && p.y <= r[3] + pad)) continue;   // a label sits on or by it
+    if (no.some(k => overlap(r, k) >= 0.5 * Math.min(area, (k[2] - k[0]) * (k[3] - k[1])))) continue;      // you said it isn't an aisle
+    out.push({ r, o: cw >= ch ? 'h' : 'v', key: r.map(Math.round).join(',') });
+  }
+  const band = Math.max(40, pitch * 2);                                                                     // top to bottom, then left to right
+  return out.sort((a, b) => Math.floor(a.r[1] / band) - Math.floor(b.r[1] / band) || a.r[0] - b.r[0]);
+}
+function unlList() {
+  const m = state.marks;
+  if (!state.map) return [];
+  if (m.codes.length && m.blocksSig !== blockSig(m.codes)) { try { regroup(); } catch (e) { /* the older groups will do */ } }
+  const key = [state.store.id, state.map.w, m.codes.length, m.blocksSig, (m.notAisles || []).length, Object.keys(m.shelfFix || {}).length].join('|');
+  if (!state.unl || state.unl.key !== key) state.unl = { key, list: unlabeledShelves() };
+  return state.unl.list;
+}
+function showRect(r, zoom = 0.75) {
+  const box = viewer.getBoundingClientRect(), sc = Math.min(0.9, zoom * Math.min(box.width / Math.max(60, r[2] - r[0]), box.height / Math.max(60, r[3] - r[1])));
+  centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, sc);
 }
 // everything the Sections step asks about: long shelf groups, then long painted display strips
 function sectionAsks() {
@@ -2694,7 +2813,8 @@ function panelSave() {
   out.push(el('ul', { cls: 'checks' },
     line(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All codes placed', 'codes'),
     line(m.doors.length > 0, m.doors.length ? `${m.doors.length} door${m.doors.length === 1 ? '' : 's'}` : 'No doors marked', 'doors'),
-    line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} section ends answered`, 'sections')));
+    line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} section ends answered`, 'sections'),
+    (() => { const n = unlList().length; return line(!n, n ? `${n} shel${n === 1 ? 'f' : 'ves'} with no aisle code to check` : 'Every long shelf has a code', 'codes'); })()));
   out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Share map file (backup)', on: { click: () => shareOpenMap() } }),
     el('button', { cls: 'btn alt small', text: 'Save picture', on: { click: exportPng } })));
   out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
@@ -2750,7 +2870,7 @@ function serialize(withImage) {
     blocks: m.blocks.map(b => ({ id: b.id, prefix: b.prefix, codes: b.codes, axis: b.axis, start: b.start, ...(b.shelves ? { shelves: b.shelves } : {}) })),
     blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
-    lines: m.lines, zoneStart: m.zoneStart || {},
+    lines: m.lines, zoneStart: m.zoneStart || {}, notAisles: m.notAisles || [],
     ...(withImage ? { mapImage: withImage } : {}),
   };
 }
@@ -2766,6 +2886,7 @@ function deserialize(d) {
     blocksV: Number(d.blocksV) || 1, blocksSig: String(d.blocksSig || ''), turn: Object.fromEntries(Object.entries(d.turn || {}).filter(([, o]) => o === 'h' || o === 'v')),
     shelfFix: Object.fromEntries(Object.entries(d.shelfFix || {}).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])),
     zones: d.zones || { cell: 36, cells: {} }, lines: d.lines || {},
+    notAisles: (Array.isArray(d.notAisles) ? d.notAisles : []).map(String).filter(k => /^\d+,\d+,\d+,\d+$/.test(k)),
     zoneStart: Object.fromEntries(Object.entries(d.zoneStart || {}).filter(([, v]) => ['left', 'right', 'top', 'bottom'].includes(v)).map(([k, v]) => [String(k), v])),
   });
   return marks;
@@ -3070,7 +3191,7 @@ function pageHelp() {
     sec('setup', 'Making a map, step by step',
       p('On the Maps tab, tap New map. Each step fits on one screen: the map on top, what to do under it, and an orange button at the bottom that moves you on. The numbers across the top jump to any step.'),
       step(1, 'Screenshots', ['Choose your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on.', 'If it warns that part of the store may be missing, tap Show me. If that part really is missing, tap Add a screenshot. If your screenshots do cover the whole store, tap Looks good and carry on.']),
-      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.'], 'clip-codes', 'Placing a missed aisle code on the map'),
+      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
       step(3, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
       step(4, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
       step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
@@ -3161,7 +3282,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3178,5 +3299,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { offline, warmOffline, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
