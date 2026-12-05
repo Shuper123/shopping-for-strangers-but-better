@@ -2,8 +2,9 @@
 // cache when there isn't. The big files (the text reader, help videos, the sample store) live in a cache of
 // their own that survives app updates; the app downloads them right after install (warmOffline in app.js),
 // so maps can be built and orders read with no signal at all.
-const VERSION = '1.1.0';
-const SHELL_CACHE = 'sfs-shell-' + VERSION, FILES_CACHE = 'sfs-files-1';
+const VERSION = '1.2.0';
+const SHELL_CACHE = 'sfs-shell-' + VERSION, FILES_CACHE = 'sfs-files-2';   // rename FILES_CACHE whenever a file under help/ or sample/ changes
+const CARRY = /\/vendor\//;                  // the reader's files never change, so they carry over to a new files cache
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
 const BIG = /\/(vendor|help|sample)\//;
 
@@ -16,9 +17,9 @@ self.addEventListener('activate', e => {
     const keep = [SHELL_CACHE, FILES_CACHE], files = await caches.open(FILES_CACHE);
     for (const k of await caches.keys()) {
       if (!k.startsWith('sfs-') || keep.includes(k)) continue;
-      const old = await caches.open(k);              // carry big files over from an older version instead of downloading them again
+      const old = await caches.open(k);              // carry the reader's files over instead of downloading 11 MB again
       for (const req of await old.keys()) {
-        if (!BIG.test(new URL(req.url).pathname) || await files.match(req.url)) continue;
+        if (!CARRY.test(new URL(req.url).pathname) || await files.match(req.url)) continue;
         const r = await old.match(req); if (r && r.status === 200) await files.put(req.url, r);
       }
       await caches.delete(k);
