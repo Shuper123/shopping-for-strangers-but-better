@@ -577,7 +577,39 @@ function compose(shots, pos) {
   try { cuts = findCuts(map); } catch (e) { cuts = []; }
   g.globalCompositeOperation = 'destination-over'; g.fillStyle = '#ffffff'; g.fillRect(0, 0, map.width, map.height);
   g.globalCompositeOperation = 'source-over';
+  try { paintSeams(map); } catch (e) { /* the route planner skips them anyway */ }
   return { map, minx, miny, f, cuts };
+}
+// Paint out the lines a screenshot's edge leaves on the map (findSeams), with the floor beside them,
+// along with the white edge of the app's header that often runs right next to one.
+function paintSeams(c) {
+  const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true }), img = g.getImageData(0, 0, W, H);
+  const n = cleanSeams(img.data, W, H);
+  if (n) g.putImageData(img, 0, 0);
+  return n;
+}
+function cleanSeams(d, W, H) {
+  const seam = findSeams(d, W, H), L = i => (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
+  let n = 0;
+  const fix = (kind, lines, len, at) => {         // at(a, t): the pixel t steps across line a
+    for (let a = 0; a < lines; a++) for (let t = 0; t < len;) {
+      if (!(seam[at(a, t)] & kind)) { t++; continue; }
+      let e = t; while (e < len && seam[at(a, e)] & kind) e++;
+      let s0 = t, s1 = e;
+      while (s0 > 0 && t - s0 < 3 && L(at(a, s0 - 1)) >= 252) s0--;
+      while (s1 < len - 1 && s1 - e < 3 && L(at(a, s1)) >= 252) s1++;
+      const ok = k => k >= 0 && k < len && L(at(a, k)) >= 240, side = [s0 - 1, s1];
+      const src = side.find(k => ok(k) && L(at(a, k)) < 252) ?? side.find(ok);
+      if (src !== undefined) {
+        const q = at(a, src) * 4;
+        for (let k = s0; k < s1; k++) { const p = at(a, k) * 4; d[p] = d[q]; d[p + 1] = d[q + 1]; d[p + 2] = d[q + 2]; d[p + 3] = 255; n++; }
+      }
+      t = e;
+    }
+  };
+  fix(4, W, H, (x, y) => y * W + x);
+  fix(8, H, W, (y, x) => y * W + x);
+  return n;
 }
 // Store floor or shelves that run into a part no screenshot covers (or off the map's edge) mean a piece is missing.
 function findCuts(map) {
@@ -1225,6 +1257,7 @@ function isShelf(x, y) {
     const c = canvasOf(state.map.w, state.map.h), g = c.getContext('2d');
     g.drawImage(state.map.src, 0, 0);
     mapPix = { d: g.getImageData(0, 0, c.width, c.height).data, w: c.width, h: c.height };
+    try { cleanSeams(mapPix.d, c.width, c.height); } catch (e) { /* plan on the map as drawn */ }   // maps built before seams were painted out
   }
   x = Math.round(x); y = Math.round(y);
   if (x < 0 || y < 0 || x >= mapPix.w || y >= mapPix.h) return false;
@@ -1810,6 +1843,56 @@ function loadOrder() {
 
 // The floor you can push a cart on: a grid of small cells, clear of shelves and walls by about a cart's half width.
 let walkGrid = null;
+// A thin straight line (1 to 3 pixels) with open floor on both sides that runs on for a long way is the edge of a
+// screenshot, such as the divider under the Walmart app's header, left where shots were stitched. It isn't a wall.
+// Returns a byte per pixel with bit 4 set on a level line and bit 8 on an upright one.
+const SEAM_MIN = 150;
+function findSeams(d, W, H) {
+  const N = W * H, lum = new Uint8Array(N), mark = new Uint8Array(N), run = new Uint8Array(W), len = new Uint32Array(W);
+  for (let i = 0, p = 0; i < N; i++, p += 4) lum[i] = (d[p] + d[p + 1] + d[p + 2]) / 3;
+  const line = v => v >= 150 && v < 240, open = v => v >= 240;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {                 // down each column: a thin band crossing it is part of a level line
+      const i = y * W + x, v = lum[i];
+      if (line(v)) { if (run[x] < 9) run[x]++; continue; }
+      const r = run[x]; run[x] = 0;
+      if (r && r <= 3 && open(v) && y > r && open(lum[i - (r + 1) * W])) for (let k = 1; k <= r; k++) mark[i - k * W] |= 1;
+    }
+    for (let x = 0, r = 0; x < W; x++) {          // along the row: a thin band crossing it is part of an upright line
+      const i = y * W + x, v = lum[i];
+      if (line(v)) { r++; continue; }
+      if (r && r <= 3 && open(v) && x > r && open(lum[i - r - 1])) for (let k = 1; k <= r; k++) mark[i - k] |= 2;
+      r = 0;
+    }
+  }
+  // Keep bands that line up for SEAM_MIN pixels or more. The line carries on unbroken over shelves and labels, so
+  // measure it along the whole unbroken stretch of non-floor pixels, and want most of the open-floor part of it marked.
+  // A thin line turning off one of its ends makes it the side of an outlined box or room, which is drawn on purpose.
+  const keep = (n, k) => n >= SEAM_MIN && k >= Math.max(0.6 * SEAM_MIN, 0.3 * n);
+  const corner = (bit, at, lo, hi, other, otherMax) => {   // at(t, s): pixel t along the line, s across it
+    for (const [c0, c1] of [[lo, Math.min(hi, lo + 4)], [Math.max(lo, hi - 4), hi]]) for (let c = c0; c < c1; c++) {
+      let k = 0;
+      for (let s = 4; s <= 20; s++) { if (other - s >= 0 && mark[at(c, other - s)] & bit) k++; if (other + s < otherMax && mark[at(c, other + s)] & bit) k++; }
+      if (k >= 10) return true;
+    }
+    return false;
+  };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W;) {
+    const row = y * W;
+    if (open(lum[row + x])) { x++; continue; }
+    let e = x, k = 0; while (e < W && !open(lum[row + e])) { if (mark[row + e] & 1) k++; e++; }
+    if (keep(e - x, k) && !corner(2, (t, s) => s * W + t, x, e, y, H)) for (let j = x; j < e; j++) if (mark[row + j] & 1) mark[row + j] |= 4;
+    x = e;
+  }
+  const hits = new Uint32Array(W);
+  for (let y = 0; y <= H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x;
+    if (y < H && !open(lum[i])) { len[x]++; if (mark[i] & 2) hits[x]++; continue; }
+    if (keep(len[x], hits[x]) && !corner(1, (t, s) => t * W + s, y - len[x], y, x, W)) for (let k = y - len[x]; k < y; k++) if (mark[k * W + x] & 2) mark[k * W + x] |= 8;
+    len[x] = 0; hits[x] = 0;
+  }
+  return mark;
+}
 function getWalkGrid() {
   if (walkGrid && walkGrid.src === state.map.src) return walkGrid;
   isShelf(0, 0);
@@ -3282,7 +3365,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3299,5 +3382,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
