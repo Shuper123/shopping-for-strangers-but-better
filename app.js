@@ -1,0 +1,2965 @@
+
+{
+// ---------- constants and state ----------
+const CODE_RE = /^(?:[A-Z]{1,2}\d{1,2}|RX\d)$/;
+const I_MISREAD = /^1(\d{1,2})$/;           // capital I read as 1, e.g. I31 -> "131"
+const WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const ZONES = [['GR', 'Grocery', '#1f6feb'], ['MD', 'Middle', '#d29922'], ['GM', 'General merch', '#8957e5'], ['BK', 'Back', '#1a7f64'], ['FT', 'Front', '#e8251a']];
+const EXTRA_COLORS = ['#bf3989', '#0a7ea4', '#6e7781', '#9a6700'];
+const STATUS = { r: 'read', i: 'read, I fixed', s: 'found on a second look', p: 'partly read', u: 'placed by you' };
+
+const blankOrder = () => ({ items: [], result: null, start: 'auto', end: 'auto', cold: settings.coldLast, pins: {}, done: {}, open: null, note: '', busy: '', reading: null, loaded: false });
+const state = {
+  tab: 'shop',                   // shop, maps or help
+  editing: false,                // a map is open in the Maps setup steps
+  step: 'map',
+  shots: [],
+  crop: { auto: true, top: 0.2048, bottom: 0.8095, mask: [0.875, 0.2143, 0.974, 0.2929], maskOn: true },   // top..mask: the by-hand fallback
+  map: null,                     // {src: canvas|img, w, h, asset}
+  marks: blankMarks(),
+  build: null,                   // last build report
+  store: { id: null, name: '', thumb: '' },
+  undo: [],
+  view: { s: 1, tx: 0, ty: 0, auto: true },
+  mode: 'pan',
+  sel: { code: null, place: null, zone: 'GR', block: null },
+  showCodes: true,
+  saving: { busy: false, again: false, last: 0, err: '' },
+  staleAssets: [],               // map pictures a rebuild replaced, deleted after the next save
+  order: null,
+};
+function blankMarks() {
+  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: 2, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {} };
+}
+
+// ---------- small helpers ----------
+const $ = (s, r = document) => r.querySelector(s);
+const el = (tag, props = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === 'text') e.textContent = v;
+    else if (k === 'on') for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
+    else if (k === 'cls') e.className = v;
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids) if (k !== null && k !== undefined) e.append(k);
+  return e;
+};
+const pre = c => (c.match(/^[A-Z]+/) || [''])[0];
+const num = c => parseInt(c.slice(pre(c).length), 10);
+const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const zoneColor = z => { const f = ZONES.find(x => x[0] === z); if (f) return f[2]; let h = 0; for (const ch of z) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return EXTRA_COLORS[h % EXTRA_COLORS.length]; };
+const slug = s => (s || 'store').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'store';
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.append(s); });
+}
+function canvasOf(w, h) { const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c; }
+function toBlob(c, type = 'image/png', q) { return new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('Could not encode the map')), type, q)); }
+
+// ---------- storage on this phone (IndexedDB) ----------
+// stores: one document per store map; blobs: map pictures; kv: small things. Nothing leaves the phone.
+const DB = (() => {
+  let dbp = null;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('shopping-for-strangers', 1);
+    r.onupgradeneeded = () => { const d = r.result; for (const n of ['stores', 'blobs', 'kv']) if (!d.objectStoreNames.contains(n)) d.createObjectStore(n); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => { dbp = null; rej(r.error || new Error('Storage is not available')); };
+  }));
+  const run = async (name, mode, fn) => {
+    const d = await open();
+    return new Promise((res, rej) => {
+      const t = d.transaction(name, mode), rq = fn(t.objectStore(name));
+      let out;
+      if (rq) rq.onsuccess = () => { out = rq.result; };
+      t.oncomplete = () => res(out);
+      t.onerror = () => rej(t.error || new Error('Storage error'));
+      t.onabort = () => rej(t.error || new Error('Storage error'));
+    });
+  };
+  return {
+    get: (n, k) => run(n, 'readonly', st => st.get(k)),
+    put: (n, k, v) => run(n, 'readwrite', st => st.put(v, k)),
+    del: (n, k) => run(n, 'readwrite', st => st.delete(k)),
+    all: async n => {
+      const d = await open();
+      return new Promise((res, rej) => {
+        const t = d.transaction(n, 'readonly'), out = [], c = t.objectStore(n).openCursor();
+        c.onsuccess = () => { const cur = c.result; if (cur) { out.push([cur.key, cur.value]); cur.continue(); } };
+        t.oncomplete = () => res(out); t.onerror = () => rej(t.error);
+      });
+    },
+  };
+})();
+const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
+let persistAsked = false;
+function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
+const settings = { coldLast: true, awake: true, theme: 'auto' };
+function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
+function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
+function applyTheme() { if (settings.theme === 'light' || settings.theme === 'dark') document.documentElement.dataset.theme = settings.theme; else document.documentElement.removeAttribute('data-theme'); }
+function recentIds() { try { return JSON.parse(localStorage.getItem('sfs-recent') || '[]'); } catch (e) { return []; } }
+function touchRecent(id) { try { localStorage.setItem('sfs-recent', JSON.stringify([id, ...recentIds().filter(x => x !== id)].slice(0, 30))); } catch (e) { /* no matter */ } }
+
+// ---------- text reader (Tesseract.js, served from this tool's own files) ----------
+// Two English models read differently: the best model misses some narrow 1s that the fast model gets, and the
+// other way round, so every screenshot is read by both.
+let ocrB = null, ocrF = null, ocrProgress = null, ocrReady = null, ocrPairs = null;
+function ocrMake(kind) {
+  const bin = atob(kind === 'best' ? self.AISLE_ENG_GZ_B64 : self.AISLE_ENG_FAST_GZ_B64), data = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+  const abs = p => new URL(p, location.href).href;
+  return Tesseract.createWorker([{ code: 'eng', data }], 1, {
+    workerPath: abs('vendor/worker.min.js'), corePath: abs('vendor/'), cacheMethod: 'none',
+    logger: m => { if (ocrProgress && m.status === 'recognizing text') ocrProgress(m.progress); },
+  });
+}
+function getOcr(note) {
+  if (ocrB && ocrF) return Promise.resolve();
+  if (note) note('Loading the text reader (about 11 MB, once)');
+  return ocrReady || (ocrReady = (async () => {
+    if (!window.Tesseract) await loadScript('vendor/tesseract.min.js');
+    if (!self.AISLE_ENG_GZ_B64) await loadScript('vendor/eng-best-int.js');
+    if (!self.AISLE_ENG_FAST_GZ_B64) await loadScript('vendor/eng-fast.js');
+    const [b, f] = await Promise.all([ocrMake('best'), ocrMake('fast')]);
+    await Promise.all([b.setParameters({ tessedit_pageseg_mode: '11' }), f.setParameters({ tessedit_pageseg_mode: '11' })]);
+    ocrB = b; ocrF = f;
+  })().catch(e => { ocrReady = null; throw e; }));
+}
+// Orders are read by as many best/fast pairs as the phone has cores for: one pair on a small phone, up to three on a big one.
+function getPairs(note) {
+  const want = (window.__readCfg && window.__readCfg.pairs) || Math.max(1, Math.min(3, Math.floor((navigator.hardwareConcurrency || 2) / 3)));
+  return ocrPairs || (ocrPairs = (async () => {
+    await getOcr(note);
+    let extra = [];
+    try { extra = await Promise.all(Array.from({ length: want - 1 }, () => Promise.all([ocrMake('best'), ocrMake('fast')]))); } catch (e) { /* not enough memory: one pair will do */ }
+    return [[ocrB, ocrF], ...extra];
+  })().catch(e => { ocrPairs = null; throw e; }));
+}
+async function readWords(canvas, worker = ocrB) {
+  const { data } = await worker.recognize(canvas, {}, { blocks: true });
+  const out = [];
+  for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) for (const w of l.words || []) {
+    out.push({ t: (w.text || '').trim(), c: w.confidence, x: (w.bbox.x0 + w.bbox.x1) / 2, y: (w.bbox.y0 + w.bbox.y1) / 2 });
+  }
+  return out;
+}
+// Floor, shelves and the white outside the store all turn white, so only the dark labels are left to read.
+// Without this, a shot that is mostly white space gets its floor read as ink and no labels come out.
+function flatten(src) {
+  const c = canvasOf(src.width, src.height), g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(src, 0, 0);
+  const img = g.getImageData(0, 0, c.width, c.height), a = img.data;
+  for (let i = 0; i < a.length; i += 4) if (a[i] * 0.299 + a[i + 1] * 0.587 + a[i + 2] * 0.114 >= 215) a[i] = a[i + 1] = a[i + 2] = 255;
+  g.putImageData(img, 0, 0);
+  return c;
+}
+function scaled(src, k, thr) {
+  const c = canvasOf(src.width * k, src.height * k), g = c.getContext('2d');
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(src, 0, 0, c.width, c.height);
+  if (thr) {
+    const d = g.getImageData(0, 0, c.width, c.height), a = d.data;
+    for (let i = 0; i < a.length; i += 4) { const v = (a[i] * 0.299 + a[i + 1] * 0.587 + a[i + 2] * 0.114) < thr ? 0 : 255; a[i] = a[i + 1] = a[i + 2] = v; }
+    g.putImageData(d, 0, 0);
+  }
+  return c;
+}
+
+// ---------- screenshots ----------
+async function decodeFile(file) {
+  if ('createImageBitmap' in window) { try { return await createImageBitmap(file); } catch (e) { /* fall back */ } }
+  const url = URL.createObjectURL(file), img = new Image();
+  img.src = url; await img.decode(); URL.revokeObjectURL(url);
+  return img;
+}
+async function addShots(files) {
+  for (const f of files) {
+    if (!/^image\//.test(f.type) && !/\.(png|jpe?g|webp)$/i.test(f.name)) continue;
+    try {
+      const img = await decodeFile(f);
+      state.shots.push({ name: f.name, img, w: img.width || img.naturalWidth, h: img.height || img.naturalHeight, thumb: URL.createObjectURL(f), bad: false, auto: null });
+    } catch (e) { flash('Could not open ' + f.name); }
+  }
+  findLayouts();
+  renderPanel();
+}
+
+// ---------- finding the map in each screenshot ----------
+// The title bar, the zoom buttons and the item card stay put from shot to shot while the map slides under them,
+// so whatever changes between screenshots of the same size is map. Works for any phone and any sheet height.
+function findLayouts() {
+  const groups = new Map();
+  for (const s of state.shots) { const k = s.w + 'x' + s.h; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(s); }
+  for (const list of groups.values()) {
+    let lay = null;
+    if (list.length >= 2) { try { lay = detectLayout(list); } catch (e) { lay = null; } }
+    for (const s of list) s.auto = lay;
+  }
+}
+function bestRun(prof, thr, gap) {               // the stretch with the most change, allowing short quiet gaps
+  let best = null, cur = null, last = -1e9;
+  for (let i = 0; i < prof.length; i++) {
+    if (prof[i] <= thr) continue;
+    if (cur && i - last - 1 <= gap) { cur.b = i; cur.m += prof[i]; }
+    else { if (cur && (!best || cur.m > best.m)) best = cur; cur = { a: i, b: i, m: prof[i] }; }
+    last = i;
+  }
+  if (cur && (!best || cur.m > best.m)) best = cur;
+  return best;
+}
+function detectLayout(list) {
+  const W = list[0].w, H = list[0].h, q = 4, w = Math.round(W / q), h = Math.round(H / q), n = list.length, N = w * h;
+  const lo = new Uint8Array(N).fill(255), hi = new Uint8Array(N), sum = new Float32Array(N);
+  const c = canvasOf(w, h), g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  for (const s of list) {
+    g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(s.img, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    for (let i = 0, p = 0; i < N; i++, p += 4) {
+      const v = (d[p] * 77 + d[p + 1] * 150 + d[p + 2] * 29) >> 8;
+      if (v < lo[i]) lo[i] = v;
+      if (v > hi[i]) hi[i] = v;
+      sum[i] += v;
+    }
+  }
+  // rows: judged across the middle of the screen, away from the zoom buttons and the card's edges
+  const cx0 = Math.round(w * 0.12), cx1 = Math.round(w * 0.88), rowF = new Float32Array(h);
+  for (let y = 0; y < h; y++) { let k = 0; for (let x = cx0; x < cx1; x++) if (hi[y * w + x] - lo[y * w + x] > 12) k++; rowF[y] = k / (cx1 - cx0); }
+  const rr = bestRun(rowF, 0.02, Math.round(h * 0.03));
+  if (!rr) return null;
+  const colF = new Float32Array(w);
+  for (let x = 0; x < w; x++) { let k = 0; for (let y = rr.a; y <= rr.b; y++) if (hi[y * w + x] - lo[y * w + x] > 12) k++; colF[x] = k / (rr.b - rr.a + 1); }
+  const cr = bestRun(colF, 0.02, Math.round(w * 0.03));
+  if (!cr) return null;
+  const x0 = cr.a * q, x1 = Math.min(W, (cr.b + 1) * q), y0 = rr.a * q, y1 = Math.min(H, (rr.b + 1) * q) - Math.round(H * 0.006);   // the card's shadow
+  if (y1 - y0 < H * 0.25 || x1 - x0 < W * 0.35) return null;
+  // anything that stays put inside the map area (the zoom buttons) gets covered
+  const still = i => hi[i] - lo[i] <= 4, inked = i => still(i) && sum[i] / n < 238;
+  const seen = new Uint8Array(N), vw = cr.b - cr.a + 1, vh = rr.b - rr.a + 1, rects = [];
+  for (let y = rr.a; y <= rr.b; y++) for (let x = cr.a; x <= cr.b; x++) {
+    const i0 = y * w + x;
+    if (seen[i0] || !inked(i0)) continue;
+    const comp = [i0]; seen[i0] = 1;
+    let bx0 = x, bx1 = x, by0 = y, by1 = y;
+    for (let t = 0; t < comp.length; t++) {
+      const k = comp[t], kx = k % w, ky = (k - kx) / w;
+      if (kx < bx0) bx0 = kx; if (kx > bx1) bx1 = kx; if (ky < by0) by0 = ky; if (ky > by1) by1 = ky;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const nx = kx + dx, ny = ky + dy;
+        if (nx < cr.a || nx > cr.b || ny < rr.a || ny > rr.b) continue;
+        const j = ny * w + nx;
+        if (!seen[j] && inked(j)) { seen[j] = 1; comp.push(j); }
+      }
+    }
+    const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1, big = Math.max(bw, bh);
+    const nearEdge = bx0 - cr.a < vw * 0.25 || cr.b - bx1 < vw * 0.25 || by0 - rr.a < vh * 0.2 || rr.b - by1 < vh * 0.2;
+    if (comp.length < 3 || big > vw * 0.35 || (big / Math.min(bw, bh) > 6 && big > vw * 0.12) || !nearEdge) continue;   // a thin bar is fine if short: the zoom-out '-'
+    // grow over the button's still white face, but not far
+    const pad = Math.ceil(big * 0.6) + 2, wx0 = Math.max(cr.a, bx0 - pad), wx1 = Math.min(cr.b, bx1 + pad), wy0 = Math.max(rr.a, by0 - pad), wy1 = Math.min(rr.b, by1 + pad);
+    const grown = [...comp], mark = new Set(comp);
+    let gx0 = bx0, gx1 = bx1, gy0 = by0, gy1 = by1;
+    for (let t = 0; t < grown.length; t++) {
+      const k = grown[t], kx = k % w, ky = (k - kx) / w;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = kx + dx, ny = ky + dy, j = ny * w + nx;
+        if (nx < wx0 || nx > wx1 || ny < wy0 || ny > wy1 || mark.has(j) || !still(j)) continue;
+        mark.add(j); grown.push(j);
+        if (nx < gx0) gx0 = nx; if (nx > gx1) gx1 = nx; if (ny < gy0) gy0 = ny; if (ny > gy1) gy1 = ny;
+      }
+    }
+    rects.push([(gx0 - 3) * q - x0, (gy0 - 3) * q - y0, (gx1 + 4) * q - x0, (gy1 + 4) * q - y0]);
+  }
+  // join overlapping boxes, keep them inside the band
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let i = 0; i < rects.length && !changed; i++) for (let j = i + 1; j < rects.length && !changed; j++) {
+      const a = rects[i], b = rects[j];
+      if (a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]) { rects[i] = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]; rects.splice(j, 1); changed = true; }
+    }
+  }
+  const masks = rects.map(([a, b, cc, d]) => ({ x0: Math.max(0, a), y0: Math.max(0, b), x1: Math.min(x1 - x0, cc), y1: Math.min(y1 - y0, d) }))
+    .filter(m => m.x1 - m.x0 >= 8 && m.y1 - m.y0 >= 8);          // slivers of the card's edge
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0, masks, n };
+}
+function bandRect(shot) {
+  if (state.crop.auto && shot.auto) return { x: shot.auto.x, y: shot.auto.y, w: shot.auto.w, h: shot.auto.h };
+  const top = Math.round(shot.h * state.crop.top), bottom = Math.round(shot.h * state.crop.bottom);
+  return { x: 0, y: top, w: shot.w, h: Math.max(10, bottom - top) };
+}
+function maskRects(shot) {
+  if (state.crop.auto && shot.auto) return shot.auto.masks.map(m => ({ ...m }));
+  if (!state.crop.maskOn) return [];
+  const [x0, y0, x1, y1] = state.crop.mask, b = bandRect(shot);
+  return [{ x0: x0 * shot.w - b.x, y0: y0 * shot.h - b.y, x1: x1 * shot.w - b.x, y1: y1 * shot.h - b.y }];
+}
+function bandCanvas(shot) {
+  const b = bandRect(shot), c = canvasOf(b.w, b.h);
+  c.getContext('2d').drawImage(shot.img, b.x, b.y, b.w, b.h, 0, 0, b.w, b.h);
+  return c;
+}
+
+// The blue pin for the item you looked up sits on every screenshot. Paint it out with the floor and shelves around it.
+function removePins(c) {
+  const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true });
+  const img = g.getImageData(0, 0, W, H), d = img.data;
+  const blue = k => { const p = k * 4, r = d[p], gg = d[p + 1], b = d[p + 2]; return b > 150 && b - r > 90 && b - gg > 50 && r < 90; };
+  const seen = new Uint8Array(W * H), pins = [];
+  for (let y = 0; y < H; y += 3) for (let x = 0; x < W; x += 3) {
+    const s0 = y * W + x;
+    if (seen[s0] || !blue(s0)) continue;
+    let n = 0, x0 = x, x1 = x, y0 = y, y1 = y;
+    const stack = [s0]; seen[s0] = 1;
+    while (stack.length) {
+      const k = stack.pop(), kx = k % W, ky = (k - kx) / W; n++;
+      if (kx < x0) x0 = kx; if (kx > x1) x1 = kx; if (ky < y0) y0 = ky; if (ky > y1) y1 = ky;
+      if (kx > 0 && !seen[k - 1] && blue(k - 1)) { seen[k - 1] = 1; stack.push(k - 1); }
+      if (kx < W - 1 && !seen[k + 1] && blue(k + 1)) { seen[k + 1] = 1; stack.push(k + 1); }
+      if (ky > 0 && !seen[k - W] && blue(k - W)) { seen[k - W] = 1; stack.push(k - W); }
+      if (ky < H - 1 && !seen[k + W] && blue(k + W)) { seen[k + W] = 1; stack.push(k + W); }
+    }
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    const cutX = x0 === 0 || x1 === W - 1, cutY = y0 === 0 || y1 === H - 1;        // a pin cut off by the edge
+    const dia = cutX && !cutY ? bh : cutY && !cutX ? bw : Math.max(bw, bh);
+    if (dia < 24 || dia > W * 0.3 || n / (bw * bh) < 0.5) continue;
+    if (!cutX && !cutY && Math.min(bw, bh) / dia < 0.8) continue;
+    const r = dia / 2;
+    const cx = !cutX ? (x0 + x1) / 2 : x0 === 0 ? x1 - r : x0 + r;
+    const cy = !cutY ? (y0 + y1) / 2 : y0 === 0 ? y1 - r : y0 + r;
+    let ring = 0, looked = 0;                                // a pin has a white ring round its blue disc; icons and buttons don't
+    for (let a = 0; a < 36; a++) {
+      const px = Math.round(cx + Math.cos(a * Math.PI / 18) * r * 1.06), py = Math.round(cy + Math.sin(a * Math.PI / 18) * r * 1.06);
+      if (px < 0 || py < 0 || px >= W || py >= H) continue;
+      const p = (py * W + px) * 4; looked++;
+      if (d[p] > 215 && d[p + 1] > 215 && d[p + 2] > 215) ring++;
+    }
+    if (looked < 8 || ring / looked < 0.6) continue;
+    pins.push({ cx, cy, r });
+  }
+  for (const p of pins) paintOut(d, W, H, p);
+  if (pins.length) g.putImageData(img, 0, 0);
+  return pins.length;
+}
+function paintOut(d, W, H, { cx, cy, r }) {
+  const R = r * 1.3;
+  const inPin = (x, y) => {
+    const dx = x - cx, dy = y - cy;
+    if (dx * dx + dy * dy <= R * R) return true;
+    const t = dy / r;                                       // the pointer and its soft shadow under the disc
+    return t >= 0.8 && t <= 1.72 && Math.abs(dx) <= r * (0.5 - 0.6 * Math.max(0, t - 1.3)) + 4;
+  };
+  paintRegion(d, W, H, inPin, Math.max(0, Math.floor(cx - R - 1)), Math.min(W - 1, Math.ceil(cx + R + 1)), Math.max(0, Math.floor(cy - R - 1)), Math.min(H - 1, Math.ceil(cy + 1.75 * r + 4)));
+}
+// Fill the pixels inside a region from what is just outside it, along rows or columns, whichever way the shelves run.
+function paintRegion(d, W, H, inPin, xa, xb, ya, yb) {
+  const lum = p => (d[p] + d[p + 1] + d[p + 2]) / 3;
+  // a few light pixels just past the edge of the pin (skipping label text), as one colour
+  const sample = (x, y, dx, dy) => {
+    const light = [], white = [];             // floor or shelf; white only counts where nothing else is near (outside the store)
+    for (let k = 2; k <= 30 && light.length < 5; k++) {
+      const sx = x + dx * k, sy = y + dy * k;
+      if (sx < 0 || sy < 0 || sx >= W || sy >= H) break;
+      const p = (sy * W + sx) * 4, v = lum(p);
+      if (v >= 252) white.push(p); else if (v >= 195) light.push(p);
+    }
+    const got = light.length >= 2 ? light : white.length ? white : light;
+    if (!got.length) return null;
+    const med = ch => { const v = got.map(p => d[p + ch]).sort((a, b) => a - b); return v[v.length >> 1]; };
+    return [med(0), med(1), med(2)];
+  };
+  const lines = horiz => {
+    const out = [];
+    const [a0, a1, b0, b1] = horiz ? [ya, yb, xa, xb] : [xa, xb, ya, yb];
+    for (let u = a0; u <= a1; u++) {
+      let first = -1, last = -1;
+      for (let v = b0; v <= b1; v++) { const [x, y] = horiz ? [v, u] : [u, v]; if (inPin(x, y)) { if (first < 0) first = v; last = v; } }
+      if (first < 0) continue;
+      let A = horiz ? sample(first, u, -1, 0) : sample(u, first, 0, -1), B = horiz ? sample(last, u, 1, 0) : sample(u, last, 0, 1);
+      const white = c => c && c[0] + c[1] + c[2] >= 3 * 252;          // a label's white outline gives way to the floor or shelf opposite
+      if (white(A) && B && !white(B)) A = B; else if (white(B) && A && !white(A)) B = A;
+      out.push({ u, first, last, A: A || B, B: B || A });
+    }
+    return out;
+  };
+  const same = l => l.A && l.B && Math.abs((l.A[0] + l.A[1] + l.A[2]) - (l.B[0] + l.B[1] + l.B[2])) < 30;
+  const hz = lines(true), vt = lines(false);
+  const score = ls => ls.length ? ls.filter(same).length / ls.length : 0;
+  const horiz = score(hz) >= score(vt), use = horiz ? hz : vt;
+  for (const l of use) {
+    if (!l.A) continue;
+    const mid = (l.first + l.last) / 2, avg = same(l) ? l.A.map((v, i) => (v + l.B[i]) >> 1) : null;
+    for (let v = l.first; v <= l.last; v++) {
+      const [x, y] = horiz ? [v, l.u] : [l.u, v];
+      if (!inPin(x, y)) continue;
+      const col = avg || (v < mid ? l.A : l.B), p = (y * W + x) * 4;
+      d[p] = col[0]; d[p + 1] = col[1]; d[p + 2] = col[2]; d[p + 3] = 255;
+    }
+  }
+}
+
+// Zoom buttons that slipped into a stitched map: a short dark - or + on a white button face. Paints each one out.
+function cleanButtons(c) {
+  const W = c.width, H = c.height, g = c.getContext('2d', { willReadFrequently: true });
+  const img = g.getImageData(0, 0, W, H), d = img.data;
+  const lum = i => (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
+  const seen = new Uint8Array(W * H), found = [];
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x++) {
+    const i0 = y * W + x;
+    if (seen[i0] || lum(i0) >= 110) continue;
+    const comp = [i0]; seen[i0] = 1;
+    let x0 = x, x1 = x, y0 = y, y1 = y, big = false;
+    for (let t = 0; t < comp.length; t++) {
+      const k = comp[t], kx = k % W, ky = (k - kx) / W;
+      if (kx < x0) x0 = kx; if (kx > x1) x1 = kx; if (ky < y0) y0 = ky; if (ky > y1) y1 = ky;
+      if (comp.length > 3000) { big = true; break; }
+      for (const j of [k - 1, k + 1, k - W, k + W]) if (j >= 0 && j < W * H && !seen[j] && Math.abs((j % W) - kx) <= 1 && lum(j) < 110) { seen[j] = 1; comp.push(j); }
+    }
+    if (big) continue;
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, fill = comp.length / (w * h);
+    let kind = null;
+    if (w >= 18 && w <= 80 && h >= 2 && h <= 10 && fill > 0.7) kind = '-';
+    else if (w >= 18 && w <= 80 && h >= 18 && h <= 80 && Math.abs(w - h) <= 0.2 * Math.max(w, h) && fill < 0.4) {
+      const mx = (x0 + x1) >> 1, my = (y0 + y1) >> 1;
+      let row = 0, col = 0;
+      for (let k = x0; k <= x1; k++) if (lum(my * W + k) < 110) row++;
+      for (let k = y0; k <= y1; k++) if (lum(k * W + mx) < 110) col++;
+      if (row > 0.8 * w && col > 0.8 * h) kind = '+';
+    }
+    if (!kind) continue;
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    let white = 0, n = 0;                     // it sits on a white button face, unlike a dash in a label
+    for (const r of [0.6 * w, 0.75 * w, 0.9 * w]) for (let k = 0; k < 48; k++) {
+      const px = Math.round(cx + r * Math.cos(k * Math.PI / 24)), py = Math.round(cy + r * Math.sin(k * Math.PI / 24));
+      if (px < 0 || py < 0 || px >= W || py >= H) continue;
+      n++; if (lum(py * W + px) >= 250) white++;
+    }
+    if (n && white / n >= 0.9) found.push({ cx, cy, s: 1.6 * w });   // the button plus its soft shadow
+  }
+  for (const b of found) {
+    const xa = Math.max(0, Math.floor(b.cx - b.s)), xb = Math.min(W - 1, Math.ceil(b.cx + b.s)), ya = Math.max(0, Math.floor(b.cy - b.s)), yb = Math.min(H - 1, Math.ceil(b.cy + b.s + 20));
+    paintRegion(d, W, H, (x, y) => x >= xa && x <= xb && y >= ya && y <= yb, xa, xb, ya, yb);
+  }
+  if (found.length) g.putImageData(img, 0, 0);
+  return found.length;
+}
+
+// ---------- building the map ----------
+const inRects = (ms, x, y) => !!ms && ms.some(m => x > m.x0 && x < m.x1 && y > m.y0 && y < m.y1);
+function codesFromWords(words, k, masks) {
+  const out = [];
+  for (const w of words) {
+    if (!w.t || w.c <= 50) continue;
+    const x = w.x / k, y = w.y / k;
+    if (inRects(masks, x, y)) continue;
+    let code = w.t, fixed = false;
+    if (!CODE_RE.test(code)) { const m = I_MISREAD.exec(code); if (!m) continue; code = 'I' + m[1]; fixed = true; }
+    out.push({ code, x, y, fixed });
+  }
+  return out;
+}
+function uniqueClean(list) {             // codes read at one spot only (both models may read the same label)
+  const by = {}, out = {};
+  for (const r of list) if (!r.fixed) (by[r.code] = by[r.code] || []).push(r);
+  for (const [c, rs] of Object.entries(by)) {
+    if (rs.every(r => Math.abs(r.x - rs[0].x) <= 5 && Math.abs(r.y - rs[0].y) <= 5)) out[c] = { x: mean(rs.map(r => r.x)), y: mean(rs.map(r => r.y)) };
+  }
+  return out;
+}
+function stitch(shots) {
+  const n = shots.length, edges = [];
+  for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+    const a = shots[i].clean, b = shots[j].clean, shared = Object.keys(a).filter(c => b[c]);
+    if (shared.length < 2) continue;
+    const dx = shared.map(c => a[c].x - b[c].x), dy = shared.map(c => a[c].y - b[c].y);
+    const mx = median(dx), my = median(dy);
+    const inl = shared.map((c, k) => [dx[k], dy[k]]).filter(([x, y]) => Math.abs(x - mx) <= 3 && Math.abs(y - my) <= 3);
+    if (inl.length >= 2) edges.push({ i, j, dx: mean(inl.map(v => v[0])), dy: mean(inl.map(v => v[1])), n: inl.length, shared: shared.length });
+  }
+  const strong = edges.filter(e => e.n >= 3);
+  const pos = Array(n).fill(null);
+  const deg = Array(n).fill(0);
+  for (const e of strong) { deg[e.i] += e.n; deg[e.j] += e.n; }
+  const start = deg.indexOf(Math.max(...deg));
+  pos[start] = { x: 0, y: 0 };
+  const grow = list => {
+    for (;;) {
+      let best = null;
+      for (const e of list) {
+        const a = pos[e.i], b = pos[e.j];
+        if ((a && !b) || (!a && b)) if (!best || e.n > best.n) best = e;
+      }
+      if (!best) return;
+      if (pos[best.i]) pos[best.j] = { x: pos[best.i].x + best.dx, y: pos[best.i].y + best.dy };
+      else pos[best.i] = { x: pos[best.j].x - best.dx, y: pos[best.j].y - best.dy };
+    }
+  };
+  grow(strong);
+  grow(edges);                              // weaker links (2 labels) only for shots still unplaced
+  let worst = 0;
+  for (const e of edges) if (pos[e.i] && pos[e.j]) worst = Math.max(worst, Math.abs(pos[e.j].x - pos[e.i].x - e.dx), Math.abs(pos[e.j].y - pos[e.i].y - e.dy));
+  return { pos, edges, worst };
+}
+function compose(shots, pos) {
+  const placed = shots.map((s, k) => ({ s, p: pos[k] })).filter(o => o.p);
+  const minx = Math.min(...placed.map(o => o.p.x)), miny = Math.min(...placed.map(o => o.p.y));
+  const W = Math.ceil(Math.max(...placed.map(o => o.p.x + o.s.band.width)) - minx);
+  const H = Math.ceil(Math.max(...placed.map(o => o.p.y + o.s.band.height)) - miny);
+  const f = Math.min(1, Math.sqrt(16e6 / (W * H)));       // stay under phone canvas limits
+  const map = canvasOf(W * f, H * f), g = map.getContext('2d');
+  for (const { s, p } of placed) {
+    const t = canvasOf(s.band.width, s.band.height), tg = t.getContext('2d');
+    tg.drawImage(s.band, 0, 0);
+    for (const m of s.masks || []) tg.clearRect(m.x0, m.y0, m.x1 - m.x0, m.y1 - m.y0);
+    g.drawImage(t, (p.x - minx) * f, (p.y - miny) * f, t.width * f, t.height * f);
+  }
+  let cuts = [];
+  try { cuts = findCuts(map); } catch (e) { cuts = []; }
+  g.globalCompositeOperation = 'destination-over'; g.fillStyle = '#ffffff'; g.fillRect(0, 0, map.width, map.height);
+  g.globalCompositeOperation = 'source-over';
+  return { map, minx, miny, f, cuts };
+}
+// Store floor or shelves that run into a part no screenshot covers (or off the map's edge) mean a piece is missing.
+function findCuts(map) {
+  const q = 4, w = Math.max(1, Math.round(map.width / q)), h = Math.max(1, Math.round(map.height / q)), N = w * h;
+  const c = canvasOf(w, h), g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingEnabled = true; g.drawImage(map, 0, 0, w, h);
+  const d = g.getImageData(0, 0, w, h).data, cov = new Uint8Array(N), store = new Uint8Array(N);
+  let sx0 = w, sx1 = 0, sy0 = h, sy1 = 0;
+  for (let i = 0, p = 0; i < N; i++, p += 4) {
+    if (d[p + 3] < 128) continue;
+    cov[i] = 1;
+    if (d[p] + d[p + 1] + d[p + 2] < 3 * 251) { store[i] = 1; const x = i % w, y = (i - x) / w; if (x < sx0) sx0 = x; if (x > sx1) sx1 = x; if (y < sy0) sy0 = y; if (y > sy1) sy1 = y; }
+  }
+  const open = (x, y) => x < 0 || y < 0 || x >= w || y >= h || !cov[y * w + x];
+  const flag = new Uint8Array(N), lum = i => (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (!store[i]) continue;
+    let near = false, front = false;            // front: the first store pixel in from the uncovered side
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      if (open(x + dx, y + dy)) near = front = true;
+      else if (open(x + 2 * dx, y + 2 * dy)) { near = true; if (!store[(y + dy) * w + x + dx]) front = true; }
+    }
+    if (!near) continue;
+    let st = 0, cv = 0;                         // mostly store around it, not a thin line next to white
+    for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) { const xx = x + dx, yy = y + dy; if (!open(xx, yy)) { cv++; st += store[yy * w + xx]; } }
+    if (cv && st / cv >= 0.6) flag[i] = front ? 2 : 1;
+  }
+  // report by thirds of the store, so a long cut along one side reads as top left, top, top right
+  const cells = new Map();
+  for (let i = 0; i < N; i++) {
+    if (!flag[i]) continue;
+    const x = i % w, y = (i - x) / w;
+    const cx = Math.min(2, Math.max(0, Math.floor(3 * (x - sx0) / Math.max(1, sx1 - sx0 + 1)))), cy = Math.min(2, Math.max(0, Math.floor(3 * (y - sy0) / Math.max(1, sy1 - sy0 + 1))));
+    const k = cy * 3 + cx, c = cells.get(k) || { n: 0, x0: w, x1: 0, y0: h, y1: 0, floor: 0, wall: 0 };
+    c.n++; if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
+    if (flag[i] === 2) { const v = lum(i); if (v >= 236) c.floor++; else if (v <= 222) c.wall++; }
+    cells.set(k, c);
+  }
+  const names = ['top left', 'top', 'top right', 'left side', 'middle', 'right side', 'bottom left', 'bottom', 'bottom right'], out = [];
+  for (const [k, c] of [...cells.entries()].sort((a, b) => a[0] - b[0])) {
+    if (c.n < 8) continue;                     // under ~30 px of cut edge is noise
+    if (c.floor < c.wall) continue;            // the outer wall itself sits at the edge: the store is closed there
+    out.push({ r: [c.x0 * q, c.y0 * q, (c.x1 + 1) * q, (c.y1 + 1) * q], where: names[k], n: c.n });
+  }
+  return out;
+}
+function overlapDiff(a, b, dx, dy) {           // mean grey difference where band b (shifted by dx,dy) overlaps band a
+  const x0 = Math.max(0, Math.round(dx)), y0 = Math.max(0, Math.round(dy));
+  const x1 = Math.min(a.band.width, Math.round(dx + b.band.width)), y1 = Math.min(a.band.height, Math.round(dy + b.band.height));
+  if (x1 - x0 < 20 || y1 - y0 < 20) return null;
+  const da = a.band.getContext('2d').getImageData(x0, y0, x1 - x0, y1 - y0).data;
+  const db = b.band.getContext('2d').getImageData(x0 - Math.round(dx), y0 - Math.round(dy), x1 - x0, y1 - y0).data;
+  let sum = 0, cnt = 0;
+  for (let y = 0; y < y1 - y0; y += 4) for (let x = 0; x < x1 - x0; x += 4) {
+    if (inRects(a.masks, x + x0, y + y0) || inRects(b.masks, x + x0 - dx, y + y0 - dy)) continue;
+    const i = (y * (x1 - x0) + x) * 4;
+    sum += Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]); cnt += 3;
+  }
+  return cnt ? sum / cnt : null;
+}
+function cmpRank(a, b) { for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] - b[i]; return 0; }
+function codeTable(hits) {
+  const pc = {};
+  for (const c of new Set(hits.map(h => h.code))) pc[pre(c)] = (pc[pre(c)] || 0) + 1;
+  const spots = [];
+  for (const h of hits) {
+    let s = spots.find(s => Math.abs(s.x - h.x) <= 6 && Math.abs(s.y - h.y) <= 6);
+    if (!s) { s = { x: h.x, y: h.y, reads: [] }; spots.push(s); }
+    s.reads.push(h);
+  }
+  const winners = {};
+  for (const s of spots) {
+    const tally = {};
+    for (const r of s.reads) tally[r.code] = (tally[r.code] || 0) + 1;
+    const rank = c => [pc[pre(c)] > 1 ? 1 : 0, tally[c], pc[pre(c)], c.length];  // a one-off prefix loses to a real run
+    const best = Object.keys(tally).sort((a, b) => cmpRank(rank(b), rank(a)))[0];
+    (winners[best] = winners[best] || []).push(s.reads.filter(r => r.code === best));
+  }
+  const rows = [];
+  for (const [code, groups] of Object.entries(winners)) {
+    groups.sort((a, b) => b.length - a.length);
+    if (groups.length > 1) {                // a code read at two spots belongs next to its numeric neighbours
+      const p = pre(code), n = num(code);
+      const nb = [n - 2, n + 2].map(k => winners[p + k]).filter(Boolean).map(g => g[0][0]);
+      if (nb.length) { const d = g => Math.min(...nb.map(r => Math.abs(g[0].x - r.x) + Math.abs(g[0].y - r.y))); groups.sort((a, b) => d(a) - d(b)); }
+      else {
+        const same = Object.keys(winners).filter(k => k !== code && pre(k) === p).map(k => winners[k][0][0]);
+        const lined = g => same.filter(r => Math.abs(r.x - g[0].x) <= 25 || Math.abs(r.y - g[0].y) <= 25).length;
+        groups.sort((a, b) => lined(b) - lined(a) || b.length - a.length);
+      }
+    }
+    const g = groups[0];
+    rows.push({ c: code, x: mean(g.map(r => r.x)), y: mean(g.map(r => r.y)), st: g.every(r => r.fixed) ? 'i' : 'r' });
+  }
+  return rows;
+}
+async function lookFor(code, x, y, rx = 90, ry = 40) {
+  const src = state.map.src, S = 4;
+  const x0 = Math.max(0, Math.round(x - rx)), y0 = Math.max(0, Math.round(y - ry));
+  const x1 = Math.min(state.map.w, Math.round(x + rx)), y1 = Math.min(state.map.h, Math.round(y + ry));
+  if (x1 - x0 < 8 || y1 - y0 < 8) return null;
+  const c = canvasOf((x1 - x0) * S, (y1 - y0) * S), g = c.getContext('2d');
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+  g.drawImage(src, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
+  const reads = [];
+  for (const [worker, thr] of [[ocrF, null], [ocrB, null], [ocrF, 170], [ocrB, 170]]) {
+    const words = await readWords(thr ? scaled(c, 1, thr) : c, worker);
+    for (const w of words) reads.push({ t: w.t, x: x0 + w.x / S, y: y0 + w.y / S });
+    const exact = reads.filter(r => r.t === code || (code[0] === 'I' && r.t[0] === '1' && 'I' + r.t.slice(1) === code));
+    if (exact.length) {
+      exact.sort((a, b) => (Math.abs(a.x - x) + Math.abs(a.y - y)) - (Math.abs(b.x - x) + Math.abs(b.y - y)));
+      return { x: exact[0].x, y: exact[0].y, kind: 's' };
+    }
+  }
+  // The reader often merges narrow 1s (A11 -> "A1", A1 -> "A"): accept a partial reading only right where the code should be
+  for (const r of reads) {
+    if (r.t && code.startsWith(r.t) && (r.t.length >= 2 || !/\d$/.test(r.t)) && Math.abs(r.x - x) <= 20 && Math.abs(r.y - y) <= 20) return { x: r.x, y: r.y, kind: 'p' };
+  }
+  return null;
+}
+// ---------- which way each labelled shelf runs, and runs of shelves that point the same way ----------
+// axis 'h': the shelf runs left-right, so section 1 is at its left or right end; 'v': up-down; 'x': a small box or unclear.
+function measureShelves(codes, fixes = {}) {
+  if (!state.map) return {};
+  isShelf(0, 0);                                         // loads the map's pixels
+  const W = mapPix.w, H = mapPix.h, d = mapPix.d;
+  const shelf = i => { const p = i * 4, r = d[p], g = d[p + 1], b = d[p + 2], v = (r + g + b) / 3; return v >= 205 && v <= 236 && Math.max(r, g, b) - Math.min(r, g, b) < 12; };
+  const comp = new Uint16Array(W * H), comps = [null];   // pixel -> piece of shelf, filled as needed
+  const fill = i0 => {
+    if (comp[i0]) return comps[comp[i0]];
+    if (comps.length > 65000) return null;
+    const id = comps.length; comps.push(null);
+    const q = [i0]; comp[i0] = id;
+    let x0 = W, x1 = 0, y0 = H, y1 = 0, big = false;
+    for (let t = 0; t < q.length; t++) {
+      const i = q[t], x = i % W, y = (i - x) / W;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      if (q.length > 60000 || x1 - x0 > W * 0.4 || y1 - y0 > H * 0.4) { big = true; break; }
+      if (x > 0 && !comp[i - 1] && shelf(i - 1)) { comp[i - 1] = id; q.push(i - 1); }
+      if (x < W - 1 && !comp[i + 1] && shelf(i + 1)) { comp[i + 1] = id; q.push(i + 1); }
+      if (y > 0 && !comp[i - W] && shelf(i - W)) { comp[i - W] = id; q.push(i - W); }
+      if (y < H - 1 && !comp[i + W] && shelf(i + W)) { comp[i + W] = id; q.push(i + W); }
+    }
+    comps[id] = big || q.length < 40 ? null : [x0, y0, x1 + 1, y1 + 1];   // under 40 px: the inside of a letter
+    return comps[id];
+  };
+  const at = (x, y) => {                                 // the shelf a label sits on, skipping bits inside the letters
+    x = Math.round(x); y = Math.round(y);
+    const cands = [];
+    for (let dy = -30; dy <= 30; dy += 2) for (let dx = -44; dx <= 44; dx += 2) {
+      const X = x + dx, Y = y + dy;
+      if (X >= 0 && Y >= 0 && X < W && Y < H && shelf(Y * W + X)) cands.push([dx * dx + 2 * dy * dy, Y * W + X]);
+    }
+    cands.sort((a, b) => a[0] - b[0]);
+    for (const [, i] of cands) { const r = fill(i); if (r) return r; }
+    return null;
+  };
+  const list = codes.filter(r => !isNaN(num(r.c)));
+  const steps = [];
+  const byPre = {};
+  for (const r of list) (byPre[pre(r.c)] = byPre[pre(r.c)] || []).push(r);
+  for (const rs of Object.values(byPre)) { rs.sort((a, b) => num(a.c) - num(b.c)); for (let i = 1; i < rs.length; i++) if (num(rs[i].c) - num(rs[i - 1].c) === 2) steps.push(Math.abs(rs[i].x - rs[i - 1].x) + Math.abs(rs[i].y - rs[i - 1].y)); }
+  steps.sort((a, b) => a - b);
+  const med = steps.length ? steps[steps.length >> 1] : 70;
+  const own = {};
+  for (const r of list) own[r.c] = fixes[r.c] || at(r.x, r.y);
+  const shape = r => { const w = r[2] - r[0], h = r[3] - r[1]; return w >= 1.6 * h ? 'h' : h >= 1.6 * w ? 'v' : 'x'; };
+  // a piece that is another label's shelf, or continues one in a straight line
+  const ownedByOther = (c, n) => {
+    for (const [k, o] of Object.entries(own)) {
+      if (k === c || !o) continue;
+      if (o[0] === n[0] && o[1] === n[1] && o[2] === n[2] && o[3] === n[3]) return true;
+      const ow = o[2] - o[0], oh = o[3] - o[1], nw = n[2] - n[0], nh = n[3] - n[1];
+      if (ow >= 1.6 * oh && Math.min(o[3], n[3]) - Math.max(o[1], n[1]) >= 0.7 * Math.min(oh, nh) && Math.max(n[0] - o[2], o[0] - n[2]) <= Math.max(2 * oh, 40)) return true;
+      if (oh >= 1.6 * ow && Math.min(o[2], n[2]) - Math.max(o[0], n[0]) >= 0.7 * Math.min(ow, nw) && Math.max(n[1] - o[3], o[1] - n[3]) <= Math.max(2 * ow, 40)) return true;
+    }
+    return false;
+  };
+  const out = {};
+  for (const r of list) {
+    const box = own[r.c];
+    if (fixes[r.c]) { out[r.c] = { r: fixes[r.c], o: shape(fixes[r.c]) }; continue; }     // a shelf you drew by hand
+    if (!box) { out[r.c] = { r: [r.x - 12, r.y - 8, r.x + 12, r.y + 8], o: 'x' }; continue; }
+    const o = shape(box), bw = box[2] - box[0], bh = box[3] - box[1];
+    if (o !== 'x' && Math.max(bw, bh) >= 0.6 * med) { out[r.c] = { r: box, o }; continue; }
+    // a small box at the end of a row: take the direction of the long shelf right beside it
+    const reach = Math.round(Math.max(bw, bh) * 1.5) + 12, cx = (box[0] + box[2]) >> 1, cy = (box[1] + box[3]) >> 1;
+    let found = null;
+    for (const dir of ['right', 'left', 'down', 'up']) {
+      for (let k = 1; k < reach; k++) {
+        const [X, Y] = dir === 'right' ? [box[2] + k, cy] : dir === 'left' ? [box[0] - 1 - k, cy] : dir === 'down' ? [cx, box[3] + k] : [cx, box[1] - 1 - k];
+        if (X < 0 || Y < 0 || X >= W || Y >= H) break;
+        if (!shelf(Y * W + X)) continue;
+        const n = fill(Y * W + X);
+        if (n && !ownedByOther(r.c, n)) {
+          const nw = n[2] - n[0], nh = n[3] - n[1], along = dir === 'right' || dir === 'left';
+          const u = [Math.min(box[0], n[0]), Math.min(box[1], n[1]), Math.max(box[2], n[2]), Math.max(box[3], n[3])];
+          if (along && nw >= 2 * nh && Math.min(box[3], n[3]) - Math.max(box[1], n[1]) >= 0.5 * bh && (!found || nw > found.len)) found = { o: 'h', r: u, len: nw };
+          if (!along && nh >= 2 * nw && Math.min(box[2], n[2]) - Math.max(box[0], n[0]) >= 0.5 * bw && (!found || nh > found.len)) found = { o: 'v', r: u, len: nh };
+        }
+        break;
+      }
+    }
+    out[r.c] = found ? { r: found.r, o: found.o } : { r: box, o };
+  }
+  out._med = med;
+  return out;
+}
+function detectBlocks(codes, turn = {}, fixes = {}) {
+  const S = measureShelves(codes, fixes), med = S._med || 70;
+  for (const [c, o] of Object.entries(turn)) if (S[c] && (o === 'h' || o === 'v')) S[c].o = o;   // your corrections
+  const P = {};
+  for (const r of codes) P[r.c] = r;
+  const span = (a, b, c) => {                            // is label c inside the stretch from shelf a to shelf b
+    const ra = S[a].r, rb = S[b].r, p = P[c];
+    return p.x >= Math.min(ra[0], rb[0]) - med && p.x <= Math.max(ra[2], rb[2]) + med && p.y >= Math.min(ra[1], rb[1]) - med && p.y <= Math.max(ra[3], rb[3]) + med;
+  };
+  const blocked = (r1, r2, o) => {                       // a labelled shelf running the other way sits between them
+    const other = o === 'h' ? 'v' : 'h';
+    const [x0, x1, y0, y1] = o === 'h' ? [Math.max(r1[0], r2[0]), Math.min(r1[2], r2[2]), Math.min(r1[3], r2[3]), Math.max(r1[1], r2[1])]
+      : [Math.min(r1[2], r2[2]), Math.max(r1[0], r2[0]), Math.max(r1[1], r2[1]), Math.min(r1[3], r2[3])];
+    for (const [c, s] of Object.entries(S)) if (c !== '_med' && s.o === other && s.r[0] < x1 && s.r[2] > x0 && s.r[1] < y1 && s.r[3] > y0) return true;
+    return false;
+  };
+  const joins = (a, b) => {
+    const s1 = S[a], s2 = S[b];
+    if (s1.o !== s2.o) return false;
+    if (s1.o === 'x') return Math.abs(P[a].x - P[b].x) + Math.abs(P[a].y - P[b].y) <= 2.5 * med;
+    const r1 = s1.r, r2 = s2.r;
+    const [ov, gap, len] = s1.o === 'h' ? [Math.min(r1[2], r2[2]) - Math.max(r1[0], r2[0]), Math.max(r1[1], r2[1]) - Math.min(r1[3], r2[3]), Math.min(r1[2] - r1[0], r2[2] - r2[0])]
+      : [Math.min(r1[3], r2[3]) - Math.max(r1[1], r2[1]), Math.max(r1[0], r2[0]) - Math.min(r1[2], r2[2]), Math.min(r1[3] - r1[1], r2[3] - r2[1])];
+    return ov >= 0.4 * len && gap <= 2.5 * med && !blocked(r1, r2, s1.o);
+  };
+  const byPre = {};
+  for (const r of codes) if (S[r.c]) (byPre[pre(r.c)] = byPre[pre(r.c)] || []).push(r.c);
+  const groups = [];
+  for (const cs of Object.values(byPre)) {
+    cs.sort((a, b) => num(a) - num(b));
+    let cur = [cs[0]];
+    for (let i = 1; i < cs.length;) {
+      const c = cs[i], last = cur[cur.length - 1];
+      if (num(c) - num(last) <= 4 && joins(last, c)) { cur.push(c); i++; continue; }
+      const n = cs[i + 1], o = (cur.map(k => S[k].o).find(v => v !== 'x')) || 'x';
+      if (n) {
+        // a small unclear box between two shelves of this run joins it
+        const lastClear = [...cur].reverse().find(k => S[k].o !== 'x');
+        if (o !== 'x' && S[c].o === 'x' && lastClear && S[n].o === o && num(n) - num(lastClear) <= 8 && span(lastClear, n, c) && joins(lastClear, n)) { S[c] = { ...S[c], o }; cur.push(c, n); i += 2; continue; }
+        // a stray label somewhere else on the map doesn't split the run
+        if (num(n) - num(last) <= 8 && !span(last, n, c) && joins(last, n)) { groups.push([c]); cur.push(n); i += 2; continue; }
+      }
+      groups.push(cur); cur = [c]; i++;
+    }
+    groups.push(cur);
+  }
+  return groups.map(g => {
+    const o = (g.map(k => S[k].o).find(v => v !== 'x')) || 'x';
+    return { id: g[0] + '-' + g[g.length - 1], prefix: pre(g[0]), codes: g, axis: o, start: null, shelves: Object.fromEntries(g.map(k => [k, S[k].r.map(Math.round)])) };
+  }).sort((a, b) => a.prefix.localeCompare(b.prefix) || num(a.codes[0]) - num(b.codes[0]));
+}
+const blockSig = codes => codes.filter(r => !isNaN(num(r.c))).map(r => `${r.c}:${Math.round(r.x / 4)},${Math.round(r.y / 4)}`).sort().join(' ');
+const fitsEnd = (axis, st) => axis === 'x' || (axis === 'h' ? st === 'left' || st === 'right' : st === 'top' || st === 'bottom');
+// group again (after reopening an older save, placing codes or turning a run), keeping each answer that still fits
+function upgradeBlocks() {          // saves from before shelves were measured get grouped again once
+  if (state.marks.blocksV === 2 || !state.marks.codes.length) return null;
+  try { const r = regroup(); state.regrouped = r; return r; } catch (e) { return null; }
+}
+function regroup() {
+  const m = state.marks, was = new Map();
+  for (const b of m.blocks) if (b.start) for (const c of b.codes) was.set(c, b.start);
+  const blocks = detectBlocks(m.codes, m.turn || {}, m.shelfFix || {});
+  let kept = 0;
+  for (const b of blocks) {
+    const votes = {};
+    for (const c of b.codes) { const st = was.get(c); if (st && fitsEnd(b.axis, st)) votes[st] = (votes[st] || 0) + 1; }
+    const best = Object.entries(votes).sort((a, b2) => b2[1] - a[1])[0];
+    if (best) { b.start = best[0]; if (b.axis === 'h' || b.axis === 'v') kept++; }
+  }
+  m.blocks = blocks; m.blocksV = 2; m.blocksSig = blockSig(m.codes);
+  return { kept, had: was.size > 0 };
+}
+async function buildMap() {
+  const shots = state.shots;
+  if (shots.length < 2) { flash('Add at least two zoomed-in screenshots'); return; }
+  state.build = { running: true, phase: '', pct: 0, notes: [] };
+  renderPanel();
+  const set = (phase, pct) => { state.build.phase = phase; if (pct !== undefined) state.build.pct = pct; renderProgress(); };
+  const T = { start: performance.now() }; if (window.__sfs) window.__sfs.timing = T;
+  const oldAsset = state.map && state.map.asset;
+  try {
+    findLayouts();
+    await getOcr(p => set(p, 2));
+    T.engine = Math.round(performance.now() - T.start);
+    let found = '';                                  // the store's name, from the title above the map
+    try {
+      const s0 = shots[0], h = Math.max(10, bandRect(s0).y);
+      const strip = canvasOf(s0.w, h); strip.getContext('2d').drawImage(s0.img, 0, 0, s0.w, h, 0, 0, s0.w, h);
+      const words = (await readWords(scaled(strip, 2), ocrB)).filter(w => w.c > 60 && /^[A-Za-z][A-Za-z.'&-]*$/.test(w.t));
+      const rowY = words.find(w => w.t === 'Map');
+      if (rowY) {
+        const line = words.filter(w => Math.abs(w.y - rowY.y) < 24 && w.x < rowY.x).sort((a, b) => a.x - b.x).map(w => w.t).join(' ');
+        if (line.length > 2) found = line;
+      }
+    } catch (e) { /* the name is only a suggestion */ }
+    let pinned = 0;
+    for (let k = 0; k < shots.length; k++) {
+      const s = shots[k];
+      s.band = bandCanvas(s); s.masks = maskRects(s); s.bad = false;
+      if (removePins(s.band)) pinned++;
+      const base = 5 + (k / shots.length) * 75, span = 75 / shots.length;
+      set(`Reading screenshot ${k + 1} of ${shots.length}`, base);
+      let done = 0;
+      const tick = () => set(`Reading screenshot ${k + 1} of ${shots.length}`, base + span * (++done) / 3);
+      const c2 = scaled(s.band, 2);
+      const [r1, [r2, r3]] = await Promise.all([
+        readWords(c2, ocrB).then(w => { tick(); return w; }),
+        (async () => { const a = await readWords(c2, ocrF); tick(); const b = await readWords(scaled(s.band, 3, 170), ocrF); tick(); return [a, b]; })(),
+      ]);
+      s.r1 = codesFromWords(r1, 2, s.masks); s.r2 = codesFromWords(r2, 2, s.masks); s.r3 = codesFromWords(r3, 3, s.masks); s.r4 = [];
+      if (new Set([...s.r1, ...s.r2, ...s.r3].map(r => r.code)).size < 6) {   // mostly white space: read again with the floor whitened
+        const flat = scaled(flatten(s.band), 2);
+        const [f1, f2] = await Promise.all([readWords(flat, ocrB), readWords(flat, ocrF)]);
+        s.r4 = [...codesFromWords(f1, 2, s.masks), ...codesFromWords(f2, 2, s.masks)];
+      }
+      s.clean = uniqueClean([...s.r1, ...s.r2, ...s.r3, ...s.r4]);
+    }
+    ocrProgress = null;
+    T.reading = Math.round(performance.now() - T.start);
+    set('Lining up the screenshots', 82);
+    const { pos, edges, worst } = stitch(shots);
+    const unplaced = shots.map((s, k) => pos[k] ? null : k).filter(k => k !== null);
+    unplaced.forEach(k => { shots[k].bad = true; });
+    if (shots.length - unplaced.length < 1) throw new Error('None of the screenshots share aisle labels. Zoom in further and overlap each shot with the last.');
+    const flagged = [];
+    for (const e of edges) if (pos[e.i] && pos[e.j] && e.n >= 3) {
+      const d = overlapDiff(shots[e.i], shots[e.j], pos[e.j].x - pos[e.i].x, pos[e.j].y - pos[e.i].y);
+      if (d !== null && d > 8) flagged.push(e.j + 1);
+    }
+    const { map, minx, miny, f, cuts } = compose(shots, pos);
+    let buttons = 0;
+    try { buttons = cleanButtons(map); } catch (e) { /* a leftover button is only cosmetic */ }
+    setMap({ src: map, w: map.width, h: map.height, asset: null, clean: 1, built: Date.now() });
+    // every reading from both passes, placed on the stitched map
+    const hits = [];
+    shots.forEach((s, k) => {
+      if (!pos[k]) return;
+      const seen = new Set();
+      for (const r of [...s.r1, ...s.r2, ...s.r3, ...s.r4]) {
+        const key = r.code + '|' + Math.round(r.x / 6) + '|' + Math.round(r.y / 6);
+        if (seen.has(key)) continue; seen.add(key);
+        hits.push({ code: r.code, x: (r.x + pos[k].x - minx) * f, y: (r.y + pos[k].y - miny) * f, fixed: r.fixed });
+      }
+    });
+    const rows = codeTable(hits);
+    set('Taking a second look at gaps', 88);
+    await Promise.all([ocrB.setParameters({ tessedit_char_whitelist: WHITELIST }), ocrF.setParameters({ tessedit_char_whitelist: WHITELIST })]);
+    const have = new Map(rows.map(r => [r.c, r]));
+    const byPre = {};
+    for (const r of rows) (byPre[pre(r.c)] = byPre[pre(r.c)] || []).push(r);
+    const targets = [];
+    for (const [p, list] of Object.entries(byPre)) {
+      if (list.length < 3) continue;                      // a one-off prefix is more likely a misread than a run
+      const odd = list.filter(r => num(r.c) % 2).sort((a, b) => num(a.c) - num(b.c));
+      for (let i = 1; i < odd.length; i++) {
+        const a = odd[i - 1], b = odd[i], steps = (num(b.c) - num(a.c)) / 2;
+        for (let k = 1; k < steps; k++) {
+          const aligned = Math.abs(a.x - b.x) <= 25 || Math.abs(a.y - b.y) <= 25;
+          targets.push({ c: p + (num(a.c) + 2 * k), guess: aligned ? { x: a.x + (b.x - a.x) * k / steps, y: a.y + (b.y - a.y) * k / steps } : null });
+        }
+      }
+      if (odd.length && num(odd[0].c) > 1) for (let n = 1; n < num(odd[0].c); n += 2) targets.push({ c: p + n, guess: null });
+    }
+    const stepGuess = c => {
+      const p = pre(c), n = num(c), g = k => have.get(p + k);
+      if (g(n + 2) && g(n + 4)) return { x: 2 * g(n + 2).x - g(n + 4).x, y: 2 * g(n + 2).y - g(n + 4).y };
+      if (g(n - 2) && g(n - 4)) return { x: 2 * g(n - 2).x - g(n - 4).x, y: 2 * g(n - 2).y - g(n - 4).y };
+      if (g(n - 2) && g(n + 2)) return { x: (g(n - 2).x + g(n + 2).x) / 2, y: (g(n - 2).y + g(n + 2).y) / 2 };
+      return null;
+    };
+    const review = [];
+    targets.splice(80);                                     // keep the second look bounded
+    const oneOff = rows.filter(r => byPre[pre(r.c)].length === 1 && !/^(RX|V|YY)$/.test(pre(r.c)));
+    for (let t = 0; t < targets.length; t++) {
+      const { c } = targets[t];
+      set(`Second look: ${c} (${t + 1} of ${targets.length})`, 88 + 10 * t / Math.max(1, targets.length));
+      if (have.has(c)) continue;
+      // a lone code with the right number where this one belongs had its letter misread (D19 read as P19)
+      const g0 = targets[t].guess || stepGuess(c);
+      const mis = g0 && oneOff.find(r => num(r.c) === num(c) && rows.includes(r) && Math.hypot(r.x - g0.x, r.y - g0.y) <= 45);
+      if (mis) { rows.splice(rows.indexOf(mis), 1); const r = { c, x: mis.x, y: mis.y, st: 'p' }; rows.push(r); have.set(c, r); continue; }
+      let hit = null;
+      if (targets[t].guess) hit = await lookFor(c, targets[t].guess.x, targets[t].guess.y);
+      if (!hit) { const g = stepGuess(c); if (g) hit = (await lookFor(c, g.x, g.y, 140, 60)) || (await lookFor(c, g.x, g.y)); }
+      if (hit) { const r = { c, x: hit.x, y: hit.y, st: hit.kind }; rows.push(r); have.set(c, r); }
+      else review.push(c);
+    }
+    await Promise.all([ocrB.setParameters({ tessedit_char_whitelist: '' }), ocrF.setParameters({ tessedit_char_whitelist: '' })]);
+    T.secondLook = Math.round(performance.now() - T.start); T.targets = targets.length;
+    rows.sort((a, b) => pre(a.c).localeCompare(pre(b.c)) || num(a.c) - num(b.c));
+    state.marks = blankMarks();
+    state.marks.codes = rows.map(r => ({ c: r.c, x: Math.round(r.x * 10) / 10, y: Math.round(r.y * 10) / 10, st: r.st }));
+    state.marks.review = [...new Set(review)].filter(c => !have.has(c)).sort((a, b) => pre(a).localeCompare(pre(b)) || num(a) - num(b));
+    state.marks.turn = {}; state.marks.blocks = detectBlocks(state.marks.codes); state.marks.blocksV = 2; state.marks.blocksSig = blockSig(state.marks.codes);
+    state.undo = [];
+    // a rebuild of the open store replaces it; a different store becomes a new one
+    const prev = state.store, same = prev.id && (!found || !prev.name || found.toLowerCase() === prev.name.toLowerCase());
+    state.store = { id: same ? prev.id : null, name: found || (same ? prev.name : '') || '' };
+    if (same && oldAsset) state.staleAssets.push(oldAsset);
+    const auto = shots.every(s => state.crop.auto && s.auto);
+    state.build = { running: false, done: true, placed: shots.length - unplaced.length, total: shots.length, unplaced: unplaced.map(k => k + 1), flagged: [...new Set(flagged)], worst, codes: rows.length, review: state.marks.review.length, w: map.width, h: map.height, scaled: f < 1, cuts, pinned, auto, buttons };
+    for (const s of shots) { s.band = null; }
+    $('#empty').style.display = 'none';
+    fit();
+    renderSteps();
+    renderPanel();
+    scheduleSave(true);
+  } catch (e) {
+    console.error(e);
+    state.build = { running: false, error: (e && e.message) || String(e) };
+    renderPanel();
+  }
+}
+
+// ---------- the map viewer ----------
+const cv = $('#cv'), viewer = $('#viewer');
+let raf = 0;
+const draw = () => { if (!raf) raf = requestAnimationFrame(render); };
+const ro = new ResizeObserver(() => { const r = viewer.getBoundingClientRect(), d = devicePixelRatio || 1; cv.width = Math.round(r.width * d); cv.height = Math.round(r.height * d); if (state.view.auto) fit(); else draw(); });
+ro.observe(viewer);
+const toMap = (sx, sy) => ({ x: (sx - state.view.tx) / state.view.s, y: (sy - state.view.ty) / state.view.s });
+const toScreen = (x, y) => ({ x: x * state.view.s + state.view.tx, y: y * state.view.s + state.view.ty });
+function fit() {
+  if (!state.map) return;
+  const r = viewer.getBoundingClientRect(), s = Math.min(r.width / state.map.w, r.height / state.map.h) * 0.96;
+  state.view = { s, tx: (r.width - state.map.w * s) / 2, ty: (r.height - state.map.h * s) / 2, auto: true };
+  draw();
+}
+function zoomAt(f, sx, sy) {
+  const v = state.view, r = viewer.getBoundingClientRect();
+  const minS = state.map ? Math.min(r.width / state.map.w, r.height / state.map.h) * 0.5 : 0.05;
+  const s = Math.min(6, Math.max(minS, v.s * f)), k = s / v.s;
+  v.tx = sx - (sx - v.tx) * k; v.ty = sy - (sy - v.ty) * k; v.s = s; v.auto = false; draw();
+}
+function centerOn(x, y, s) {
+  const r = viewer.getBoundingClientRect(), v = state.view;
+  if (s) v.s = s;
+  v.tx = r.width / 2 - x * v.s; v.ty = r.height / 2 - y * v.s; v.auto = false; revealViewer(); draw();
+}
+function render() {
+  raf = 0;
+  const st = state.tab === 'maps' && state.editing ? state.step : state.tab === 'shop' ? 'shop' : '';
+  const g = cv.getContext('2d'), d = devicePixelRatio || 1, v = state.view;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.fillStyle = getComputedStyle(viewer).backgroundColor; g.fillRect(0, 0, cv.width, cv.height);
+  if (!state.map) return;
+  g.setTransform(d * v.s, 0, 0, d * v.s, d * v.tx, d * v.ty);
+  g.imageSmoothingEnabled = v.s < 1.5;
+  g.drawImage(state.map.src, 0, 0);
+  const z = state.marks.zones, cell = z.cell;
+  for (const [code, list] of Object.entries(z.cells)) {
+    if (!list.size || st === 'shop') continue;
+    g.fillStyle = zoneColor(code) + '66';
+    for (const k of list) { const [i, j] = k.split(',').map(Number); g.fillRect(i * cell, j * cell, cell, cell); }
+  }
+  if (st === 'displays' && cell * v.s >= 6) {
+    const a = toMap(0, 0), b = toMap(cv.width / d, cv.height / d);
+    g.strokeStyle = 'rgba(12,13,14,.22)'; g.lineWidth = 1 / v.s; g.beginPath();
+    for (let i = Math.max(0, Math.floor(a.x / cell)); i * cell <= Math.min(state.map.w, b.x); i++) { g.moveTo(i * cell, Math.max(0, a.y)); g.lineTo(i * cell, Math.min(state.map.h, b.y)); }
+    for (let j = Math.max(0, Math.floor(a.y / cell)); j * cell <= Math.min(state.map.h, b.y); j++) { g.moveTo(Math.max(0, a.x), j * cell); g.lineTo(Math.min(state.map.w, b.x), j * cell); }
+    g.stroke();
+  }
+  const boxes = [...state.marks.checkouts, ...(gesture && gesture.box ? [gesture.box.r] : [])];
+  if (boxes.length) {
+    g.fillStyle = 'rgba(232,37,26,.12)'; g.strokeStyle = '#e8251a'; g.lineWidth = 3 / v.s; g.setLineDash([10 / v.s, 6 / v.s]);
+    for (const co of boxes) { g.fillRect(co[0], co[1], co[2] - co[0], co[3] - co[1]); g.strokeRect(co[0], co[1], co[2] - co[0], co[3] - co[1]); }
+    g.setLineDash([]);
+  }
+  const cuts = st === 'map' && state.build && state.build.done ? state.build.cuts || [] : [];
+  if (cuts.length) {
+    g.strokeStyle = '#e8251a'; g.lineWidth = 5 / v.s; g.setLineDash([16 / v.s, 9 / v.s]);
+    for (const c of cuts) { const p = 40; g.strokeRect(c.r[0] - p, c.r[1] - p, c.r[2] - c.r[0] + 2 * p, c.r[3] - c.r[1] + 2 * p); }
+    g.setLineDash([]);
+  }
+  const blk = st === 'sections' && state.marks.blocks.find(b => b.id === state.sel.block);
+  const br = blk && blockRect(blk);
+  if (br) {
+    g.strokeStyle = '#d29922'; g.fillStyle = 'rgba(210,153,34,.14)';
+    if (blk.shelves) {
+      g.lineWidth = 2 / v.s; g.setLineDash([8 / v.s, 6 / v.s]); g.strokeRect(br[0], br[1], br[2] - br[0], br[3] - br[1]); g.setLineDash([]);
+      g.lineWidth = 3 / v.s;
+      for (const r of Object.values(blk.shelves)) { g.fillRect(r[0], r[1], r[2] - r[0], r[3] - r[1]); g.strokeRect(r[0], r[1], r[2] - r[0], r[3] - r[1]); }
+    } else {
+      g.lineWidth = 4 / v.s; g.fillRect(br[0], br[1], br[2] - br[0], br[3] - br[1]); g.strokeRect(br[0], br[1], br[2] - br[0], br[3] - br[1]);
+    }
+  }
+  const route = st === 'shop' && state.order.result;
+  if (route) {                                       // the walk, under the stop numbers
+    g.lineJoin = 'round'; g.lineCap = 'round';
+    for (const [w, col] of [[9, 'rgba(255,255,255,.85)'], [5, '#e8251a']]) {
+      g.strokeStyle = col; g.lineWidth = w / v.s;
+      for (const path of route.paths) { if (path.length < 2) continue; g.beginPath(); g.moveTo(path[0][0], path[0][1]); for (let i = 1; i < path.length; i++) g.lineTo(path[i][0], path[i][1]); g.stroke(); }
+    }
+  }
+  g.setTransform(d, 0, 0, d, 0, 0);
+  const badge = (q, text, col, small) => {
+    const hh = small ? 16 : 22;
+    g.font = `700 ${small ? 10 : 12}px system-ui,sans-serif`; const bw = Math.max(hh, g.measureText(text).width + 12);
+    g.fillStyle = col; g.beginPath(); g.roundRect ? g.roundRect(q.x - bw / 2, q.y - hh / 2, bw, hh, hh / 2) : g.rect(q.x - bw / 2, q.y - hh / 2, bw, hh); g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = small ? 1.5 : 2; g.stroke();
+    g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, q.x, q.y + 0.5);
+  };
+  if (st === 'doors') state.marks.checkouts.forEach((co, i) => badge(toScreen(co[0], co[1]), 'SC ' + (i + 1), '#e8251a'));
+  if (route) {
+    if (route.startPt) { const q = toScreen(route.startPt[0], route.startPt[1]); q.y -= 28; badge(q, 'Start', '#137a52'); }
+    if (route.endPt) { const q = toScreen(route.endPt[0], route.endPt[1]); q.y -= route.startPt && route.endPt[0] === route.startPt[0] && route.endPt[1] === route.startPt[1] ? 52 : 0; badge(q, 'End', '#137a52'); }
+    // checked-off stops underneath, then the rest with lower numbers on top, and the next stop last and green
+    const small = v.s < 0.3, isDone = k => stopDone(route.stops[k]);
+    const next = route.stops.findIndex(x => !stopDone(x));
+    const order = route.stops.map((x, k) => k).sort((a, b) => (isDone(b) ? 1 : 0) - (isDone(a) ? 1 : 0) || b - a);
+    for (const k of order) if (k !== next) badge(toScreen(route.stops[k].x, route.stops[k].y), String(k + 1), isDone(k) ? '#8c959f' : '#101316', small);
+    if (next >= 0) { const q = toScreen(route.stops[next].x, route.stops[next].y); g.fillStyle = 'rgba(232,69,30,.25)'; g.beginPath(); g.arc(q.x, q.y, 22, 0, 7); g.fill(); badge(q, String(next + 1), '#e8451e'); }
+  }
+  if (st === 'sections') {
+    for (const b of state.marks.blocks) {
+      if (!b.start) continue;
+      const sel = b.id === state.sel.block;
+      const rs = b.shelves ? Object.values(b.shelves) : [blockRect(b)].filter(Boolean);
+      for (const r of rs) {
+        const pt = shelfEnd(r, b.start); if (!pt) continue;
+        const q = toScreen(pt[0], pt[1]), k = sel ? 13 : 9, off = { left: [-k, 0], right: [k, 0], top: [0, -k], bottom: [0, k] }[b.start];
+        q.x += off[0]; q.y += off[1];                    // just past the shelf's end, clear of its label
+        if (!sel && v.s < 0.35) { g.fillStyle = '#d29922'; g.strokeStyle = '#fff'; g.lineWidth = 1; g.beginPath(); g.arc(q.x, q.y, 3.5, 0, 7); g.fill(); g.stroke(); }
+        else badge(q, '1', sel ? '#0c0d0e' : '#d29922', !sel);
+      }
+    }
+  }
+  for (const [code, pts] of Object.entries(state.marks.lines)) {
+    if (!pts.length || st === 'shop') continue;
+    const col = zoneColor(code);
+    g.strokeStyle = col; g.lineWidth = 3; g.beginPath();
+    pts.forEach((p, i) => { const q = toScreen(p[0], p[1]); i ? g.lineTo(q.x, q.y) : g.moveTo(q.x, q.y); }); g.stroke();
+    pts.forEach((p, i) => {
+      const q = toScreen(p[0], p[1]);
+      g.fillStyle = col; g.beginPath(); g.arc(q.x, q.y, i ? 6 : 11, 0, 7); g.fill();
+      if (!i) { g.fillStyle = '#fff'; g.font = '700 12px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('1', q.x, q.y + 0.5); }
+    });
+  }
+  if (state.showCodes && (st === 'codes' || st === 'map')) {
+    for (const r of state.marks.codes) {
+      const q = toScreen(r.x, r.y);
+      if (q.x < -10 || q.y < -10 || q.x > cv.width / d + 10 || q.y > cv.height / d + 10) continue;
+      const col = r.st === 'u' ? '#1f6feb' : r.st === 'p' ? '#d29922' : '#e8251a';
+      g.fillStyle = col; g.strokeStyle = '#fff'; g.lineWidth = 1.5;
+      g.beginPath(); g.arc(q.x, q.y, v.s > 0.5 ? 5 : 3.5, 0, 7); g.fill(); g.stroke();
+    }
+  }
+  const sc = state.sel.code && codeOf(state.sel.code);
+  if (sc && st === 'codes') {
+    const q = toScreen(sc.x, sc.y);
+    g.strokeStyle = '#e8251a'; g.lineWidth = 3; g.beginPath(); g.arc(q.x, q.y, 16, 0, 7); g.stroke();
+    g.font = '700 14px system-ui,sans-serif'; const w = g.measureText(sc.c).width + 14;
+    g.fillStyle = '#0c0d0e'; g.fillRect(q.x + 18, q.y - 26, w, 24); g.fillStyle = '#fff'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(sc.c, q.x + 25, q.y - 14);
+  }
+  if (state.marks.pickup && (st === 'doors' || st === 'shop')) {
+    const q = toScreen(state.marks.pickup[0], state.marks.pickup[1]);
+    g.fillStyle = '#137a52'; g.beginPath(); g.arc(q.x, q.y, 15, 0, 7); g.fill(); g.strokeStyle = '#fff'; g.lineWidth = 2; g.stroke();
+    g.fillStyle = '#fff'; g.font = '800 13px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('P', q.x, q.y + 0.5);
+  }
+  for (const [x, y] of state.marks.doors) {
+    const q = toScreen(x, y);
+    g.fillStyle = '#e8251a'; g.beginPath(); g.arc(q.x, q.y, 15, 0, 7); g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 2.5; g.beginPath();
+    g.moveTo(q.x - 4, q.y - 7); g.lineTo(q.x - 4, q.y + 7); g.moveTo(q.x - 7, q.y + 3); g.lineTo(q.x - 4, q.y + 7); g.lineTo(q.x - 1, q.y + 3);
+    g.moveTo(q.x + 4, q.y + 7); g.lineTo(q.x + 4, q.y - 7); g.moveTo(q.x + 1, q.y - 3); g.lineTo(q.x + 4, q.y - 7); g.lineTo(q.x + 7, q.y - 3); g.stroke();
+  }
+}
+const codeOf = c => state.marks.codes.find(r => r.c === c);
+function setMap(m) { if (state.map && state.map.url && (!m || m.url !== state.map.url)) URL.revokeObjectURL(state.map.url); state.map = m; mapPix = null; walkGrid = null; state.order = blankOrder(); }
+
+// Labels sit at one end of their shelves; look at the map's shelf grey to see which way the shelves run
+let mapPix = null;
+function isShelf(x, y) {
+  if (!mapPix) {
+    const c = canvasOf(state.map.w, state.map.h), g = c.getContext('2d');
+    g.drawImage(state.map.src, 0, 0);
+    mapPix = { d: g.getImageData(0, 0, c.width, c.height).data, w: c.width, h: c.height };
+  }
+  x = Math.round(x); y = Math.round(y);
+  if (x < 0 || y < 0 || x >= mapPix.w || y >= mapPix.h) return false;
+  const i = (y * mapPix.w + x) * 4, r = mapPix.d[i], gg = mapPix.d[i + 1], b = mapPix.d[i + 2], v = (r + gg + b) / 3;
+  return v >= 205 && v <= 236 && Math.max(r, gg, b) - Math.min(r, gg, b) < 12;
+}
+const shelfEnd = (r, st) => ({ left: [r[0], (r[1] + r[3]) / 2], right: [r[2], (r[1] + r[3]) / 2], top: [(r[0] + r[2]) / 2, r[1]], bottom: [(r[0] + r[2]) / 2, r[3]] })[st];
+function blockRect(b) {
+  if (!state.map) return null;
+  const rs = b.shelves ? Object.values(b.shelves) : [];
+  if (rs.length) {
+    const pad = 24;
+    return [Math.max(0, Math.min(...rs.map(r => r[0])) - pad), Math.max(0, Math.min(...rs.map(r => r[1])) - pad),
+      Math.min(state.map.w, Math.max(...rs.map(r => r[2])) + pad), Math.min(state.map.h, Math.max(...rs.map(r => r[3])) + pad)];
+  }
+  const ps = b.codes.map(codeOf).filter(Boolean);
+  if (!ps.length) return null;
+  if (b.side === undefined) {
+    let neg = 0, posi = 0;
+    try {
+      for (const p of ps) for (let t = 30; t <= 150; t += 10) {
+        const [ax, ay] = b.axis === 'col' ? [t, 0] : [0, t];
+        if (isShelf(p.x - ax, p.y - ay)) neg++;
+        if (isShelf(p.x + ax, p.y + ay)) posi++;
+      }
+    } catch (e) { /* unreadable pixels: show both sides */ }
+    b.side = neg === posi ? 0 : neg > posi ? -1 : 1;
+  }
+  const xs = ps.map(p => p.x), ys = ps.map(p => p.y), pad = 40, reach = b.axis === 'col' ? 420 : 300;
+  const r = [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad];
+  const lo = b.axis === 'col' ? 0 : 1, hi = lo + 2;
+  if (b.side <= 0) r[lo] -= reach;
+  if (b.side >= 0) r[hi] += reach;
+  r[0] = Math.max(0, r[0]); r[1] = Math.max(0, r[1]); r[2] = Math.min(state.map.w, r[2]); r[3] = Math.min(state.map.h, r[3]);
+  return r;
+}
+
+// gestures: one finger pans (or paints / draws in those modes), two fingers pinch, a short tap acts
+const pts = new Map();
+let gesture = null;
+const local = e => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+cv.addEventListener('pointerdown', e => {
+  if (!state.map) return;
+  cv.setPointerCapture(e.pointerId);
+  const p = local(e); pts.set(e.pointerId, p);
+  if (pts.size === 1) {
+    gesture = { type: 'one', sx: p.x, sy: p.y, lx: p.x, ly: p.y, t: performance.now(), moved: false };
+    if (state.mode === 'paint' || state.mode === 'erase') { pushUndo(); gesture.paint = true; paintAt(toMap(p.x, p.y)); }
+    if (state.mode === 'box' || state.mode === 'shelfbox') { pushUndo(); const m = toMap(p.x, p.y); gesture.box = { a: m, r: [m.x, m.y, m.x, m.y] }; }
+  } else if (pts.size === 2) {
+    const [a, b] = [...pts.values()];
+    if (gesture && gesture.box) gesture.box = null;
+    gesture = { type: 'two', d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, moved: true };
+  }
+});
+cv.addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId) || !gesture) return;
+  const p = local(e); pts.set(e.pointerId, p);
+  if (gesture.type === 'two' && pts.size >= 2) {
+    const [a, b] = [...pts.values()], d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    if (gesture.d > 0) zoomAt(d / gesture.d, mx, my);
+    state.view.tx += mx - gesture.mx; state.view.ty += my - gesture.my;
+    gesture.d = d; gesture.mx = mx; gesture.my = my; draw(); return;
+  }
+  if (gesture.type !== 'one') return;
+  if (Math.hypot(p.x - gesture.sx, p.y - gesture.sy) > 7) gesture.moved = true;
+  if (gesture.paint) {
+    const a = toMap(gesture.lx, gesture.ly), b = toMap(p.x, p.y), cell = state.marks.zones.cell;
+    const n = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / (cell / 2)));
+    for (let i = 1; i <= n; i++) paintAt({ x: a.x + (b.x - a.x) * i / n, y: a.y + (b.y - a.y) * i / n });
+  } else if (gesture.box) {
+    const m = toMap(p.x, p.y); gesture.box.r = [Math.min(gesture.box.a.x, m.x), Math.min(gesture.box.a.y, m.y), Math.max(gesture.box.a.x, m.x), Math.max(gesture.box.a.y, m.y)];
+  } else if (gesture.moved) {
+    state.view.tx += p.x - gesture.lx; state.view.ty += p.y - gesture.ly; state.view.auto = false;
+  }
+  gesture.lx = p.x; gesture.ly = p.y; draw();
+});
+const endPointer = e => {
+  if (!pts.has(e.pointerId)) return;
+  const p = local(e); pts.delete(e.pointerId);
+  if (gesture && gesture.type === 'one') {
+    if (gesture.box) {
+      const r = gesture.box.r;
+      if (r[2] - r[0] > 8 && r[3] - r[1] > 8) {
+        if (state.mode === 'shelfbox') {
+          const c = state.sel.fixCode, m = state.marks;
+          m.shelfFix = { ...(m.shelfFix || {}), [c]: r.map(v => Math.round(v)) };
+          if (m.turn) delete m.turn[c];
+          regroup();
+          const nb = m.blocks.find(b => b.codes.includes(c)); state.sel.block = nb ? nb.id : null;
+          gesture.box = null; setMode('pan'); afterChange();
+        } else { state.marks.checkouts.push(r.map(v => Math.round(v))); afterChange(); }
+      }
+      else state.undo.pop();
+    } else if (gesture.paint) afterChange();
+    else if (!gesture.moved && performance.now() - gesture.t < 700) tap(toMap(p.x, p.y), p);
+  }
+  if (pts.size === 1) { const q = [...pts.values()][0]; gesture = { type: 'one', sx: q.x, sy: q.y, lx: q.x, ly: q.y, t: 0, moved: true }; }
+  else if (pts.size === 0) gesture = null;
+  draw();
+};
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', endPointer);
+cv.addEventListener('wheel', e => { if (!state.map) return; e.preventDefault(); const p = local(e); zoomAt(Math.exp(-e.deltaY * 0.0015), p.x, p.y); }, { passive: false });
+$('#zIn').onclick = () => { const r = viewer.getBoundingClientRect(); zoomAt(1.4, r.width / 2, r.height / 2); };
+$('#zOut').onclick = () => { const r = viewer.getBoundingClientRect(); zoomAt(1 / 1.4, r.width / 2, r.height / 2); };
+$('#zFit').onclick = fit;
+$('#undoBtn').onclick = () => {
+  const snap = state.undo.pop();
+  if (!snap) { flash('Nothing to undo'); return; }
+  state.marks = unpack(snap); afterChange(true);
+};
+
+// ---------- marking actions ----------
+function pack(m) { return JSON.stringify({ ...m, zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).map(([k, s]) => [k, [...s]])) } }); }
+function unpack(s) {
+  const m = typeof s === 'string' ? JSON.parse(s) : s, z = m.zones || { cell: 36, cells: {} };
+  const out = { ...blankMarks(), ...m, zones: { cell: z.cell || 36, cells: Object.fromEntries(Object.entries(z.cells || {}).map(([k, a]) => [k, new Set(a)])) } };
+  if (!Array.isArray(out.checkouts)) out.checkouts = [];
+  if (out.checkout) out.checkouts = [...out.checkouts, out.checkout];   // older files had one box
+  delete out.checkout;
+  return out;
+}
+function pushUndo() { state.undo.push(pack(state.marks)); if (state.undo.length > 80) state.undo.shift(); }
+function afterChange(fromUndo) { if (state.tab !== 'shop') state.order.result = null; draw(); renderPanel(); renderHint(); scheduleSave(); if (!fromUndo) $('#undoBtn').disabled = false; }
+function paintAt(m) {
+  const z = state.marks.zones, cell = z.cell;
+  if (m.x < 0 || m.y < 0 || m.x > state.map.w || m.y > state.map.h) return;
+  const key = Math.floor(m.x / cell) + ',' + Math.floor(m.y / cell);
+  if (state.mode === 'erase') { for (const s of Object.values(z.cells)) s.delete(key); }
+  else { for (const [k, s] of Object.entries(z.cells)) if (k !== state.sel.zone) s.delete(key); (z.cells[state.sel.zone] = z.cells[state.sel.zone] || new Set()).add(key); }
+}
+function tap(m, screen) {
+  const near = (x, y, r) => { const q = toScreen(x, y); return Math.hypot(q.x - screen.x, q.y - screen.y) <= r; };
+  if (state.mode === 'place' && state.sel.place) {
+    pushUndo();
+    const c = state.sel.place, ex = codeOf(c);
+    if (ex) { ex.x = Math.round(m.x); ex.y = Math.round(m.y); ex.st = 'u'; }
+    else state.marks.codes.push({ c, x: Math.round(m.x), y: Math.round(m.y), st: 'u' });
+    state.marks.review = state.marks.review.filter(x => x !== c);
+    state.sel.code = c;
+    const next = state.sel.queue ? state.marks.review[0] : null;
+    if (next) state.sel.place = next; else { state.sel.place = null; state.mode = 'pan'; }
+    afterChange(); return;
+  }
+  if (state.mode === 'pickup') {
+    pushUndo();
+    state.marks.pickup = state.marks.pickup && near(state.marks.pickup[0], state.marks.pickup[1], 22) ? null : [Math.round(m.x), Math.round(m.y)];
+    state.mode = 'pan'; afterChange(); return;
+  }
+  if (state.mode === 'fix') { foundHere(m); return; }
+  if (state.mode === 'door') {
+    pushUndo();
+    const i = state.marks.doors.findIndex(([x, y]) => near(x, y, 22));
+    if (i >= 0) state.marks.doors.splice(i, 1); else state.marks.doors.push([Math.round(m.x), Math.round(m.y)]);
+    afterChange(); return;
+  }
+  if (state.mode === 'line') {
+    pushUndo();
+    (state.marks.lines[state.sel.zone] = state.marks.lines[state.sel.zone] || []).push([Math.round(m.x), Math.round(m.y)]);
+    afterChange(); return;
+  }
+  if (state.tab === 'shop' && state.order.result) {          // tap a stop number to see it in the list
+    const rs = state.order.result.stops; let best = -1, bd = 24;
+    rs.forEach((x, k) => { const q = toScreen(x.x, x.y), dd = Math.hypot(q.x - screen.x, q.y - screen.y); if (dd < bd) { bd = dd; best = k; } });
+    if (best >= 0) { state.order.open = stopKey(rs[best]); renderPanel(); const li = document.querySelector(`[data-stop="${best}"]`); if (li) li.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+    return;
+  }
+  if (state.tab === 'maps' && (state.step === 'codes' || state.step === 'map')) {
+    let best = null, bd = 18;
+    for (const r of state.marks.codes) { const q = toScreen(r.x, r.y), dd = Math.hypot(q.x - screen.x, q.y - screen.y); if (dd < bd) { bd = dd; best = r; } }
+    state.sel.code = best ? best.c : null;
+    if (best && state.step === 'map') go('codes'); else { renderPanel(); draw(); }
+  }
+}
+function revealViewer() {
+  if (!window.matchMedia('(max-width:900px)').matches) return;
+  const r = viewer.getBoundingClientRect();
+  if (r.top < -40 || r.bottom > innerHeight + 40) viewer.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+function setMode(mode, extra = {}) {
+  state.mode = mode; Object.assign(state.sel, extra);
+  if (mode !== 'pan') revealViewer();
+  cv.style.cursor = mode === 'pan' ? 'grab' : 'crosshair';
+  renderHint(); renderPanel(); draw();
+}
+function renderHint() {
+  const h = $('#hint'); h.replaceChildren();
+  let msg = '';
+  if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
+  else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
+  else if (state.mode === 'pickup') msg = 'Tap the pickup area, where you get carts and drop off orders';
+  else if (state.mode === 'fix') msg = 'Tap the spot on the map where you found it';
+  else if (state.mode === 'box') msg = `Drag a box over each self-checkout area (${state.marks.checkouts.length} so far)`;
+  else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
+  else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
+  else if (state.mode === 'erase') msg = 'Erasing: drag over painted squares';
+  else if (state.mode === 'line') msg = `Tap ${state.sel.zone} displays in number order, starting with 1`;
+  if (!msg) { h.classList.remove('on'); return; }
+  h.append(el('span', { text: msg, style: 'flex:1' }));
+  if (state.mode === 'place' && state.sel.queue) h.append(el('button', { text: 'Skip', on: { click: () => { const r = state.marks.review, i = r.indexOf(state.sel.place); const next = r[(i + 1) % r.length]; state.sel.place = next === state.sel.place ? null : next; if (!state.sel.place) setMode('pan'); else renderHint(); } } }));
+  h.append(el('button', { text: 'Done', on: { click: () => setMode('pan', { place: null, queue: false }) } }));
+  h.classList.add('on');
+}
+
+// ---------- tabs, views, steps ----------
+const panel = $('#panel'), page = $('#page');
+function viewKind() {
+  if (state.tab === 'help') return 'page';
+  if (state.tab === 'maps') return state.editing ? 'edit' : 'page';
+  return state.map ? 'work' : 'page';
+}
+function renderAll() {
+  const k = viewKind(), b = document.body, wasHidden = !b.classList.contains('view-work') && !b.classList.contains('view-edit');
+  for (const c of [...b.classList]) if (/^(tab|view)-/.test(c)) b.classList.remove(c);
+  b.classList.add('tab-' + state.tab, 'view-' + k);
+  b.classList.toggle('shopping', state.tab === 'shop' && !!state.map && !!state.order.result);
+  for (const t of document.querySelectorAll('#tabs button')) t.setAttribute('aria-current', t.dataset.tab === state.tab ? 'page' : 'false');
+  renderSteps();
+  if (k === 'page') renderPage(); else renderPanel();
+  renderHint(); setSaveState(); renderNextbar(); keepAwake();
+  if (k !== 'page' && wasHidden && state.map && state.view.auto) requestAnimationFrame(fit); else draw();
+}
+function renderPage() {
+  const f = { shop: pageShop, maps: pageMaps, help: pageHelp }[state.tab];
+  page.replaceChildren(...f().filter(Boolean));
+}
+function setTab(t, opts = {}) {
+  if (!['shop', 'maps', 'help'].includes(t)) t = 'shop';
+  if (state.mode !== 'pan') { state.mode = 'pan'; cv.style.cursor = 'grab'; }
+  state.tab = t;
+  if (location.hash !== '#' + t && !(opts.keepHash && location.hash.startsWith('#' + t))) { try { history.replaceState(null, '', '#' + t); } catch (e) { /* file:// pages */ } }
+  renderAll();
+  if (!opts.keepScroll) $('#main').scrollTop = 0;
+}
+$('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
+addEventListener('hashchange', () => { const t = location.hash.slice(1).split('-')[0]; if (t && t !== state.tab) setTab(t, { keepHash: true }); });
+$('#backToMaps').addEventListener('click', () => { state.editing = false; setTab('maps'); });
+function revealViewer() {
+  if (!window.matchMedia('(max-width:900px)').matches) return;
+  const r = viewer.getBoundingClientRect();
+  if (r.top < -40 || r.bottom > innerHeight + 40) viewer.scrollIntoView({ block: 'start', behavior: 'smooth' });
+}
+function setMode(mode, extra = {}) {
+  state.mode = mode; Object.assign(state.sel, extra);
+  if (mode !== 'pan') revealViewer();
+  cv.style.cursor = mode === 'pan' ? 'grab' : 'crosshair';
+  renderHint(); renderPanel(); draw();
+}
+function renderHint() {
+  const h = $('#hint'); h.replaceChildren();
+  let msg = '';
+  if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
+  else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
+  else if (state.mode === 'pickup') msg = 'Tap the pickup area, where you get carts and drop off orders';
+  else if (state.mode === 'fix') msg = 'Tap the spot on the map where you found it';
+  else if (state.mode === 'box') msg = `Drag a box over each self-checkout area (${state.marks.checkouts.length} so far)`;
+  else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
+  else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
+  else if (state.mode === 'erase') msg = 'Erasing: drag over painted squares';
+  else if (state.mode === 'line') msg = `Tap ${state.sel.zone} displays in number order, starting with 1`;
+  if (!msg) { h.classList.remove('on'); return; }
+  h.append(el('span', { text: msg, style: 'flex:1' }));
+  if (state.mode === 'place' && state.sel.queue) h.append(el('button', { text: 'Skip', on: { click: () => { const r = state.marks.review, i = r.indexOf(state.sel.place); const next = r[(i + 1) % r.length]; state.sel.place = next === state.sel.place ? null : next; if (!state.sel.place) setMode('pan'); else renderHint(); } } }));
+  h.append(el('button', { text: state.mode === 'fix' ? 'Cancel' : 'Done', on: { click: () => setMode('pan', { place: null, queue: false }) } }));
+  h.classList.add('on');
+}
+function go(step) {
+  state.step = step; state.editing = true;
+  if (state.mode !== 'pan') setMode('pan', { place: null, queue: false });
+  if (state.tab !== 'maps') { state.tab = 'maps'; try { history.replaceState(null, '', '#maps'); } catch (e) { /* no matter */ } }
+  renderAll();
+}
+function renderSteps() {
+  for (const b of document.querySelectorAll('#steps button')) {
+    b.setAttribute('aria-current', b.dataset.step === state.step ? 'step' : 'false');
+    b.disabled = b.dataset.step !== 'map' && b.dataset.step !== 'save' && !state.map;
+  }
+  $('#storeName').textContent = state.tab === 'help' ? '' : state.store.name || (state.map ? 'Unnamed store' : '');
+  document.body.classList.toggle('hasmap', !!state.map);
+}
+$('#steps').addEventListener('click', e => { const b = e.target.closest('button'); if (b && !b.disabled) go(b.dataset.step); });
+// ---------- routing an order ----------
+const tick = () => new Promise(r => setTimeout(r, 0));
+async function readLines(canvas, worker) {
+  const { data } = await worker.recognize(canvas, {}, { blocks: true });
+  const out = [];
+  for (const b of data.blocks || []) for (const p of b.paragraphs || []) for (const l of p.lines || []) {
+    const ws = (l.words || []).filter(w => (w.text || '').trim());
+    if (ws.length) out.push({ t: ws.map(w => w.text.trim()).join(' '), y: (l.bbox.y0 + l.bbox.y1) / 2, b: l.bbox });
+  }
+  return out;
+}
+// Read Spark's Shopping Preview screenshots (a long scrolling screenshot is fine): each item's name, aisle, section and quantity.
+async function readOrder(files) {
+  const o = state.order;
+  o.reading = { note: 'Starting', done: 0, total: 0 }; o.result = null; renderPanel();
+  const T = { t0: performance.now() }, lap = n => { T[n] = Math.round(performance.now() - T.t0); };
+  let pairs = null;
+  try {
+    if (!ocrB) { o.reading.note = 'Loading the text reader (about 11 MB, once)'; renderReading(); }
+    pairs = await getPairs(t => { o.reading.note = t; renderReading(); });
+    lap('init');
+    const readers = pairs.flat();
+    await Promise.all(readers.map(w => w.setParameters({ tessedit_pageseg_mode: '4' })));
+    const raw = [], jobs = [], shots = [];
+    for (const f of files) {
+      const img = await loadImage(URL.createObjectURL(f)), shot = shots.length;
+      const W = img.naturalWidth, H = img.naturalHeight, x0 = Math.round(W * 0.27), cw = W - x0;   // skip the product photos
+      const k = Math.min(3, Math.max(1, 1100 / cw));
+      // dark pixels in each row of the text column, in four bands: to cut parts between lines of text, and to line up overlapping shots
+      const ink = new Uint32Array(H), prof = new Uint16Array(H * 4);
+      for (let y = 0; y < H; y += 2000) {
+        const h = Math.min(2000, H - y), c = canvasOf(cw, h), g = c.getContext('2d', { willReadFrequently: true });
+        g.fillStyle = '#fff'; g.fillRect(0, 0, cw, h); g.drawImage(img, x0, y, cw, h, 0, 0, cw, h);
+        const d = g.getImageData(0, 0, cw, h).data;
+        for (let r = 0; r < h; r++) {
+          let n = 0;
+          for (let x = 0, q = r * cw * 4; x < cw; x++, q += 4) if (d[q] + d[q + 1] + d[q + 2] < 600) { n++; prof[(y + r) * 4 + ((x * 4 / cw) | 0)]++; }
+          ink[y + r] = n;
+        }
+      }
+      shots.push({ img, W, H, prof });
+      const target = Math.round(1800 / k);
+      for (let y = 0; y < H;) {
+        let end = Math.min(H, y + target);
+        if (end < H) { let bv = Infinity, best = end; for (let r = end; r > y + target * 0.6; r--) if (ink[r] < bv) { bv = ink[r]; best = r; if (!bv) break; } end = best; }
+        jobs.push({ img, x0, cw, k, y, h: end - y, im: shot });
+        y = end;
+      }
+    }
+    o.reading.total = jobs.length;
+    lap('prep');
+    const runJob = async (j, w) => {
+      const c = canvasOf(Math.round(j.cw * j.k), Math.round(j.h * j.k)), g = c.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(j.img, j.x0, j.y, j.cw, j.h, 0, 0, c.width, c.height);
+      for (const l of await readLines(c, w)) raw.push({ t: l.t, ly: j.y + l.y / j.k, img: j.img, im: j.im, box: [j.x0 + l.b.x0 / j.k, j.y + l.b.y0 / j.k, j.x0 + l.b.x1 / j.k, j.y + l.b.y1 / j.k] });
+      o.reading.done++; o.reading.note = `Reading part ${Math.min(jobs.length, o.reading.done + 1)} of ${jobs.length}`; renderReading();
+    };
+    o.reading.note = `Reading part 1 of ${jobs.length}`; renderReading();
+    let next = 0;                                     // every reader takes the next part as soon as it's free
+    await Promise.all(readers.map(async w => { while (next < jobs.length) await runJob(jobs[next++], w); }));
+    lap('first');
+    // Put the shots one after another. Where one starts partway down the last (they overlap), line them up by their pixels
+    // and keep each overlapping line once, so nothing is read twice.
+    const place = [];
+    for (let i = 0; i < shots.length; i++) {
+      const S = shots[i];
+      if (!i) { place.push({ off: 0, from: 0, to: S.H, grp: 0 }); continue; }
+      const P = shots[i - 1], pp = place[i - 1], ov = S.W === P.W ? shotOverlap(P, S) : null;
+      if (ov) {
+        const mid = ov.d + ov.L / 2;
+        pp.to = Math.min(pp.to, mid);
+        place.push({ off: pp.off + ov.d - ov.top, from: ov.top + ov.L / 2, to: S.H, grp: pp.grp });
+      } else place.push({ off: pp.off + P.H + 1000, from: 0, to: S.H, grp: pp.grp + 1 });
+    }
+    o.stitch = place.map(q => ({ ...q }));
+    // the coloured letter badge on each item, for orders shopped together
+    const badges = [];
+    shots.forEach((S, i) => { try { for (const b of findBadges(S.img)) if (b.y >= place[i].from && b.y < place[i].to) badges.push({ y: place[i].off + b.y, letter: b.letter, grp: place[i].grp }); } catch (e) { /* letters are a convenience */ } });
+    const lines = raw.filter(l => l.ly >= place[l.im].from && l.ly < place[l.im].to).map(l => ({ ...l, y: place[l.im].off + l.ly, grp: place[l.im].grp }));
+    lines.sort((a, b) => a.y - b.y);
+    // Each item is a name, an "Aisle X | Section N" line, then a row with the price and quantity.
+    const isPrice = l => PRICE_RE.test(l.t) || QTY_RE.test(l.t);
+    for (const l of lines) { l.aisleM = l.t.match(AISLE_RE); l.price = !l.aisleM && isPrice(l); }
+    // A price row with no aisle line above it means the aisle line was misread: look again at the line just above
+    const cands = [];
+    for (let k = 0, seen = false; k < lines.length; k++) {
+      const l = lines[k];
+      if (k && l.grp !== lines[k - 1].grp) seen = false;
+      if (l.aisleM) seen = true;
+      else if (l.price) {
+        if (!seen) { const up = lines[k - 1]; if (up && up.grp === l.grp && !up.price && !up.aisleM) { up.cand = true; cands.push(up); } }
+        seen = false;
+      }
+    }
+    // A second, closer look at every aisle line, read two ways, so thin digits ("11") aren't lost
+    const aisles = lines.filter(l => l.aisleM);
+    await closeReads([...aisles, ...cands], pairs);
+    lap('aisles');
+    for (const l of cands) { const m = (l.alt || []).map(x => x.match(AISLE_RE)).find(Boolean); if (m) { l.aisleM = m; l.recovered = true; aisles.push(l); } }
+    aisles.sort((a, b) => a.y - b.y);
+    o.timing = T;
+    o.lines = lines.map(l => Math.round(l.y) + ' ' + l.t + (l.alt ? ' || ' + l.alt.join(' || ') : ''));       // what the reader saw, for checking
+    const items = mergeShots(parseOrder(lines, badges));
+    o.items = items; o.done = {}; o.pins = {}; o.open = null; o.result = null; o.reading = null; o.readSecs = Math.round((performance.now() - T.t0) / 1000);
+    o.note = items.length ? '' : "No items found. Check that the screenshots show the item list with each item's aisle and section.";
+    saveOrder();
+  } catch (e) { o.reading = null; o.note = 'Could not read those screenshots.'; }
+  finally { try { await Promise.all([ocrB, ocrF].map(w => w.setParameters({ tessedit_pageseg_mode: '11' }))); } catch (e) { /* the map reader sets it again */ } }
+  renderPanel(); draw();
+}
+// Read each aisle line up close, two ways (grey with the best model, black-and-white with the fast one), a pair of readers per line.
+async function closeReads(jobs, pairs) {
+  if (!jobs.length) return;
+  const o = state.order;
+  await Promise.all(pairs.flat().map(w => w.setParameters({ tessedit_pageseg_mode: '7' })));
+  let next = 0, done = 0;
+  const one = async (j, [wb, wf]) => {
+    const img = j.img, x0 = Math.max(0, Math.floor(j.box[0] - 4)), y0 = Math.max(0, Math.floor(j.box[1] - 4)), x1 = Math.min(img.naturalWidth, Math.ceil(j.box[2] + 4)), y1 = Math.min(img.naturalHeight, Math.ceil(j.box[3] + 4)), w = x1 - x0, h = y1 - y0;
+    j.alt = [];
+    if (w < 4 || h < 4) return;
+    const k2 = Math.min(6, Math.max(1.5, 64 / h));
+    const mk = () => { const c = canvasOf(Math.round(w * k2) + 40, Math.round(h * k2) + 40), g = c.getContext('2d', { willReadFrequently: true }); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.imageSmoothingQuality = 'high'; g.drawImage(img, x0, y0, w, h, 20, 20, w * k2, h * k2); return [c, g]; };
+    const [c1] = mk(), [c2, g2] = mk();
+    const id = g2.getImageData(0, 0, c2.width, c2.height), d = id.data;
+    for (let q = 0; q < d.length; q += 4) { const v = d[q] + d[q + 1] + d[q + 2] < 3 * 185 ? 0 : 255; d[q] = d[q + 1] = d[q + 2] = v; }
+    g2.putImageData(id, 0, 0);
+    const [r1, r2] = await Promise.all([wb.recognize(c1), wf.recognize(c2)]);
+    j.alt = [r1.data.text, r2.data.text].map(t => String(t || '').replace(/\s+/g, ' ').trim());
+  };
+  o.reading.note = `Double-checking aisles (1 of ${jobs.length})`; renderReading();
+  await Promise.all(pairs.map(async pr => { while (next < jobs.length) { await one(jobs[next++], pr); done++; o.reading.note = `Double-checking aisles (${Math.min(jobs.length, done + 1)} of ${jobs.length})`; renderReading(); } }));
+}
+// Where shot B's list continues shot A's: the row of A where B's first content row sits, past any bar fixed at the top or bottom of the screen.
+function shotOverlap(A, B) {
+  const H = Math.min(A.H, B.H), INK = 6;
+  const rowInk = (S, y) => S.prof[y * 4] + S.prof[y * 4 + 1] + S.prof[y * 4 + 2] + S.prof[y * 4 + 3];
+  const same = (ya, yb) => { for (let b = 0; b < 4; b++) if (Math.abs(A.prof[ya * 4 + b] - B.prof[yb * 4 + b]) > 2) return false; return true; };
+  // a bar fixed on screen: inked rows that match at the same height in both shots (blank rows say nothing either way)
+  const fixedRun = (rowA, rowB) => { let last = -1, miss = 0; for (let r = 0; r < H * 0.3 && miss < 40; r++) { if (!same(rowA(r), rowB(r))) miss++; else if (rowInk(A, rowA(r)) >= INK) { last = r; miss = 0; } } return last + 1; };
+  let top = fixedRun(r => r, r => r);
+  const bot = fixedRun(r => A.H - 1 - r, r => B.H - 1 - r);
+  while (top < B.H - bot && rowInk(B, top) < INK) top++;                 // B's list starts at its first inked row below the bar
+  const minL = Math.max(40, Math.round(H * 0.03));
+  const score = (d, step) => {
+    let L = Math.min(A.H - bot - d, B.H - bot - top);
+    while (L > minL && rowInk(A, d + L - 1) < INK) L--;                    // A's blank tail may be padding above its bottom bar
+    if (L < minL) return null;
+    let diff = 0, ink = 0;
+    for (let r = 0; r < L; r += step) for (let b = 0; b < 4; b++) { const a = A.prof[(d + r) * 4 + b], c = B.prof[(top + r) * 4 + b]; diff += Math.abs(a - c); ink += a + c; }
+    return { d, L, s: diff / Math.max(1, ink), ink: ink * step };
+  };
+  let best = null, second = null;
+  for (let d = top; d <= A.H - bot - minL; d++) {
+    const r = score(d, 1 + Math.floor(Math.min(A.H, B.H) / 1600));
+    if (!r || r.ink <= r.L * 4) continue;
+    if (!best || r.s < best.s) { if (best && Math.abs(best.d - d) > 8) second = best; best = r; }
+    else if (Math.abs(r.d - best.d) > 8 && (!second || r.s < second.s)) second = r;
+  }
+  if (!best) return null;
+  const fine = score(best.d, 1);
+  // a clear match, and not one that a repeated line elsewhere matches nearly as well
+  return fine && fine.s < 0.04 && (!second || second.s > Math.max(0.03, 3 * fine.s)) ? { d: fine.d, L: fine.L, top, bot } : null;
+}
+const PRICE_RE = /\$\s?\d/;
+const QTY_RE = /\b[qgac][tf][yvj]\s*[:.]?\s*([0-9IlSZOo]{1,3})\b/i;
+function renderReading() { const el2 = $('#readNote'); if (el2 && state.order.reading) el2.textContent = state.order.reading.note; }
+const validCode = c => /^[A-Z]{1,3}\d{1,4}$/.test(c);
+const fixCode = raw => {
+  let t = String(raw || '').toUpperCase().replace(/[^A-Z0-9?]/g, '');
+  const m = t.match(/^([A-Z]{1,3})([0-9OIL?]{1,4})$/);
+  if (m) t = m[1] + m[2].replace(/O/g, '0').replace(/[IL]/g, '1');
+  return t;
+};
+// Is this aisle on the map: the label itself, or for an even number the back of the shelf before it
+function onMapCode(code) {
+  if (!validCode(code)) return false;
+  const m = state.marks, p = pre(code), n = num(code), shelf = p + (n % 2 ? n : n - 1);
+  return m.codes.some(c => c.c === code || c.c === shelf) || !!(m.zones.cells[p] && m.zones.cells[p].size);
+}
+// The aisle as printed, e.g. "GR1", "AP11 |", "A1?". The bar before "Section" is sometimes read as I, l or 1.
+function readCode(raw) {
+  const t = String(raw).toUpperCase().replace(/\s+/g, '').replace(/[|!:\[\]\/\\.,;]+$/, '');
+  const m = t.match(/^([A-Z]{1,3})(.*)$/);
+  if (!m) return { code: t || '?', note: '' };
+  const p = m[1], rest = m[2];
+  if (!/^[0-9OIL|!]+$/.test(rest)) return { code: p + (rest.replace(/[^0-9?]/g, '?') || '?'), note: '' };   // an unclear character: you check it
+  const digits = r => r.replace(/O/g, '0').replace(/[IL|!]/g, '1');
+  const full = p + digits(rest);
+  if (onMapCode(full) || rest.length === 1) return { code: full, note: '' };
+  for (let cut = rest.length - 1; cut >= 1; cut--) {
+    if (!/[IL|!1]/.test(rest[cut])) break;
+    const c = p + digits(rest.slice(0, cut));
+    if (onMapCode(c)) return { code: c, note: `read as ${p + rest}` };
+  }
+  return { code: full, note: '' };
+}
+const AISLE_RE = /A[il1|]s[il1|]e\s*:?\s*(.{1,12}?)\s*S[eo]c[tf][il1]on\s*:?\s*([0-9OIl]{1,4})/i;
+// Up to three reads of one aisle line: the closer read first, then the first pass, then the other close read. Most votes wins; a tie is flagged.
+function voteAisle(reads) {
+  const tally = vals => { const m = new Map(); for (const v of vals) m.set(v, (m.get(v) || 0) + 1); return [...m.entries()].sort((a, b) => b[1] - a[1]); };
+  const rc = reads.map(r => readCode(r[1])), codes = rc.map(r => r.code);
+  const secs = reads.map(r => +r[2].replace(/O/gi, '0').replace(/[Il]/g, '1') || 0).filter(v => v > 0);
+  const onMap = codes.filter(onMapCode), valid = codes.filter(validCode);
+  const tc = tally(onMap.length ? onMap : valid), ts = tally(secs), check = [];
+  // thin repeated digits ("11") are the ones that go missing, so a read with one more digit wins
+  const dropped = (a, b) => { a = String(a); b = String(b); return a.length === b.length + 1 && [...a].some((_, i) => a.slice(0, i) + a.slice(i + 1) === b); };
+  const choose = t => { let v = t[0][0]; const longer = t.find(([x]) => dropped(x, v)); return longer ? longer[0] : v; };
+  const code = tc.length ? choose(tc) : codes[0];
+  if (tc.length > 1) check.push(`aisle could be ${[code, ...tc.map(x => x[0]).filter(x => x !== code)].join(' or ')}`);
+  const sec = ts.length ? +choose(ts) : 1;
+  if (ts.length > 1) check.push(`section could be ${[sec, ...ts.map(x => x[0]).filter(x => x !== sec)].join(' or ')}`);
+  const note = (rc.find(r => r.code === code && r.note) || {}).note || '';
+  return { code, sec, check: check.join('; '), note };
+}
+// Spark marks each item of a batch with a coloured letter in a circle, left of the price: yellow A, light blue B
+function findBadges(img) {
+  const W = img.naturalWidth, H = img.naturalHeight, bw = Math.max(16, Math.round(W * 0.16)), out = [];
+  const dmin = W * 0.03, dmax = W * 0.09, band = 3000, pad = Math.ceil(dmax * 1.5);
+  for (let y0 = 0; y0 < H; y0 += band) {
+    const ya = Math.max(0, y0 - pad), yb = Math.min(H, y0 + band + pad), h = yb - ya;
+    const c = canvasOf(bw, h), g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(img, 0, ya, bw, h, 0, 0, bw, h);
+    const d = g.getImageData(0, 0, bw, h).data, lab = new Uint8Array(bw * h);
+    for (let i = 0, p = 0; i < bw * h; i++, p += 4) {
+      const r = d[p], gg = d[p + 1], b = d[p + 2];
+      if (r >= 215 && gg >= 175 && gg <= 245 && b >= 60 && b <= 170 && r - b >= 70) lab[i] = 1;          // yellow: A
+      else if (b >= 210 && gg >= 180 && gg <= 245 && r >= 70 && r <= 180 && b - r >= 45) lab[i] = 2;    // light blue: B
+    }
+    const seen = new Uint8Array(bw * h), stack = new Int32Array(bw * h);
+    for (let s0 = 0; s0 < bw * h; s0++) {
+      if (!lab[s0] || seen[s0]) continue;
+      const L = lab[s0]; let sp = 0, n = 0, x0 = bw, x1 = 0, y0b = h, y1 = 0;
+      stack[sp++] = s0; seen[s0] = 1;
+      while (sp) {
+        const i = stack[--sp], x = i % bw, y = (i - x) / bw; n++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0b) y0b = y; if (y > y1) y1 = y;
+        for (const j of [x > 0 ? i - 1 : -1, x < bw - 1 ? i + 1 : -1, y > 0 ? i - bw : -1, y < h - 1 ? i + bw : -1]) if (j >= 0 && !seen[j] && lab[j] === L) { seen[j] = 1; stack[sp++] = j; }
+      }
+      const w = x1 - x0 + 1, hh = y1 - y0b + 1, fill = n / (w * hh), cy = ya + (y0b + y1) / 2;
+      if (w < dmin || w > dmax || hh < dmin || hh > dmax || Math.abs(w - hh) > 0.25 * Math.max(w, hh) || fill < 0.45 || fill > 0.88 || (x0 + x1) / 2 > W * 0.14) continue;
+      if (cy < y0 || cy >= y0 + band) continue;            // the band that owns its centre reports it
+      // a badge has its dark letter in the middle; a yellow banana or a blue bag doesn't
+      let dark = 0, tot = 0;
+      for (let y = Math.round(y0b + hh * 0.25); y <= y0b + hh * 0.75; y++) for (let x = Math.round(x0 + w * 0.3); x <= x0 + w * 0.7; x++) { const q = (y * bw + x) * 4; tot++; if (d[q] + d[q + 1] + d[q + 2] < 3 * 120) dark++; }
+      if (!tot || dark / tot < 0.06) continue;
+      out.push({ y: cy, x: (x0 + x1) / 2, letter: L === 1 ? 'A' : 'B' });
+    }
+  }
+  // badges line up in one column; with several found, drop any that sit off it
+  if (out.length >= 3) { const mx = median(out.map(b => b.x)); return out.filter(b => Math.abs(b.x - mx) <= W * 0.02); }
+  return out;
+}
+function parseOrder(lines, badges = []) {
+  const items = [], skip = /^(\$|perishable\b|shopping preview|start shopping|qty\b|substitut)|^[\W\d_]*$/i;
+  const gaps = []; for (let i = 1; i < lines.length; i++) { const g = lines[i].y - lines[i - 1].y; if (g > 0 && g < 200) gaps.push(g); }
+  gaps.sort((a, b) => a - b);
+  const lineGap = gaps.length ? gaps[gaps.length >> 2] : 30;           // spacing inside an item's name; between items is wider
+  const nameOf = (since, y) => {                                      // the lines right above, with no big gap
+    const nm = [];
+    for (let i = since.length - 1; i >= 0 && nm.length < 3; i--) {
+      if (y - since[i].y > lineGap * 1.8) break;
+      y = since[i].y;
+      if (!since[i].cand && !skip.test(since[i].t.trim())) nm.unshift(since[i].t);
+    }
+    return nm.join(' ').replace(/\s+/g, ' ').replace(/^[^A-Za-z0-9]*([A-Z]{1,3}\s*[—–-]+\s*)?/, '').trim();
+  };
+  const id = () => Math.random().toString(36).slice(2, 9);
+  let since = [], open = false;
+  for (let k = 0; k < lines.length; k++) {
+    const l = lines[k];
+    if (k && l.grp !== lines[k - 1].grp) { since = []; open = false; }
+    if (l.aisleM) {
+      const alt = l.recovered ? [] : (l.alt || []).map(x => x.match(AISLE_RE));
+      const v = voteAisle([alt[0], l.aisleM, alt[1]].filter(Boolean));
+      const cold = since.some(x => /perish/i.test(x.t));
+      items.push({ id: id(), name: nameOf(since, l.y) || 'Item', code: v.code, sec: v.sec, im: l.grp, y: l.y, ...(cold ? { cold: true } : {}), ...(v.note ? { read: v.note } : {}), ...(v.check ? { check: v.check } : {}) });
+      since = []; open = true; continue;
+    }
+    if (l.price) {
+      // an item whose aisle line couldn't be read at all: keep it, flagged, rather than dropping it
+      if (!open) { const name = nameOf(since, l.y); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), check: "aisle line couldn't be read" }); }
+      since = []; open = false; continue;
+    }
+    since.push(l);
+  }
+  // each badge belongs to the item whose aisle line sits just above it
+  for (const b of badges) {
+    let best = null, bd = Infinity;
+    for (const it of items) {
+      if (it.im !== b.grp) continue;
+      const dy = b.y - it.y; if (dy < -lineGap * 1.2 || dy > lineGap * 4) continue;
+      const sc = Math.abs(dy - lineGap * 0.5); if (sc < bd) { bd = sc; best = it; }
+    }
+    if (best && (!best.letter || bd < best.lb)) { best.letter = b.letter; best.lb = bd; }
+  }
+  return items.map(({ y, lb, ...it }) => it);
+}
+// Shots that overlap but couldn't be lined up by their pixels: where the end of one shot's list matches the start of the next item for item, keep one copy.
+function mergeShots(items) {
+  const words = s => new Set((String(s).toLowerCase().match(/[a-z0-9]+/g) || []).filter(w => w.length > 1));
+  const nameSim = (a, b) => { const A = words(a), B = words(b); if (A.size < 3 || B.size < 3) return false; let n = 0; for (const w of A) if (B.has(w)) n++; return n / (A.size + B.size - n) >= 0.85; };
+  const same = (a, b) => a.code === b.code && a.sec === b.sec && (a.letter || '') === (b.letter || '') && nameSim(a.name, b.name);
+  const best = (a, b) => {                      // one item from two copies: the fuller name
+    const m = { ...a };
+    if (b.name.length > a.name.length) m.name = b.name;
+    return m;
+  };
+  const shots = []; for (const it of items) (shots[it.im] = shots[it.im] || []).push(it);
+  let out = [];
+  for (const sh of shots) {
+    if (!sh) continue;
+    const prev = out.filter(it => it.im === (out.length ? out[out.length - 1].im : -1));
+    let k = Math.min(prev.length, sh.length);
+    for (; k > 0; k--) { let ok = true; for (let i = 0; i < k && ok; i++) ok = same(prev[prev.length - k + i], sh[i]); if (ok) break; }
+    for (let i = 0; i < k; i++) { const at = out.length - k + i; out[at] = best(out[at], sh[i]); }
+    out = out.concat(sh.slice(k));
+  }
+  return out.map(({ im, ...it }) => it);
+}
+const orderKey = () => 'sfs-order-' + (state.store.id || 'new');
+function saveOrder() {
+  const o = state.order;
+  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, readSecs: o.readSecs || 0 })); } catch (e) { /* this browser keeps no notes */ }
+}
+function loadOrder() {
+  try {
+    const d = JSON.parse(localStorage.getItem(orderKey()) || 'null');
+    if (d && Array.isArray(d.items)) Object.assign(state.order, { items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, readSecs: d.readSecs || 0 });
+  } catch (e) { /* none saved */ }
+}
+
+// The floor you can push a cart on: a grid of small cells, clear of shelves and walls by about a cart's half width.
+let walkGrid = null;
+function getWalkGrid() {
+  if (walkGrid && walkGrid.src === state.map.src) return walkGrid;
+  isShelf(0, 0);
+  const { d, w: W, h: H } = mapPix, C = 5, gw = Math.floor(W / C), gh = Math.floor(H / C), N = gw * gh, area = C * C;
+  const solid = new Uint16Array(N), white = new Uint16Array(N), ink = new Uint16Array(N);
+  for (let y = 0; y < gh * C; y++) {
+    const gy = (y / C) | 0;
+    for (let x = 0; x < gw * C; x++) {
+      const p = (y * W + x) * 4, v = (d[p] + d[p + 1] + d[p + 2]) / 3, i = gy * gw + ((x / C) | 0);
+      if (v >= 252) white[i]++; else if (v >= 150 && v < 238) solid[i]++; else if (v < 150) ink[i]++;
+    }
+  }
+  const outside = new Uint8Array(N), q = [];
+  const seed = i => { if (!outside[i] && white[i] >= area * 0.7) { outside[i] = 1; q.push(i); } };
+  for (let x = 0; x < gw; x++) { seed(x); seed((gh - 1) * gw + x); }
+  for (let y = 0; y < gh; y++) { seed(y * gw); seed(y * gw + gw - 1); }
+  for (let t = 0; t < q.length; t++) {
+    const i = q[t], x = i % gw;
+    if (x > 0) seed(i - 1); if (x < gw - 1) seed(i + 1); if (i >= gw) seed(i - gw); if (i < N - gw) seed(i + gw);
+  }
+  // shelves, fixtures and walls block a cell; the soft edges of label text don't
+  const blocked = new Uint8Array(N);
+  for (let i = 0; i < N; i++) blocked[i] = outside[i] || (solid[i] >= area * 0.35 && ink[i] < 3) ? 1 : 0;
+  const R = 2, rowMax = new Uint8Array(N), near = new Uint8Array(N);
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { let m = 0; for (let k = Math.max(0, x - R); k <= Math.min(gw - 1, x + R) && !m; k++) m = blocked[y * gw + k]; rowMax[y * gw + x] = m; }
+  for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { let m = 0; for (let k = Math.max(0, y - R); k <= Math.min(gh - 1, y + R) && !m; k++) m = rowMax[k * gw + x]; near[y * gw + x] = m; }
+  // keep the biggest connected stretch of floor
+  const comp = new Int32Array(N), sizes = [0];
+  for (let s = 0; s < N; s++) {
+    if (near[s] || comp[s]) continue;
+    const id = sizes.length, st = [s]; comp[s] = id; let n = 0;
+    while (st.length) {
+      const i = st.pop(), x = i % gw; n++;
+      for (const j of [x > 0 ? i - 1 : -1, x < gw - 1 ? i + 1 : -1, i - gw, i + gw]) if (j >= 0 && j < N && !near[j] && !comp[j]) { comp[j] = id; st.push(j); }
+    }
+    sizes.push(n);
+  }
+  let main = 1; for (let k = 2; k < sizes.length; k++) if (sizes[k] > sizes[main]) main = k;
+  const ok = new Uint8Array(N); for (let i = 0; i < N; i++) ok[i] = comp[i] === main ? 1 : 0;
+  walkGrid = { src: state.map.src, C, gw, gh, ok };
+  return walkGrid;
+}
+function snapCell(G, x, y) {                      // nearest walkable cell to a map point
+  const cx = Math.min(G.gw - 1, Math.max(0, Math.floor(x / G.C))), cy = Math.min(G.gh - 1, Math.max(0, Math.floor(y / G.C)));
+  for (let r = 0; r < 120; r++) {
+    let best = -1, bd = 1e9;
+    for (let yy = cy - r; yy <= cy + r; yy++) for (let xx = cx - r; xx <= cx + r; xx++) {
+      if (Math.max(Math.abs(yy - cy), Math.abs(xx - cx)) !== r || xx < 0 || yy < 0 || xx >= G.gw || yy >= G.gh) continue;
+      const i = yy * G.gw + xx; if (!G.ok[i]) continue;
+      const dd = (yy - cy) ** 2 + (xx - cx) ** 2; if (dd < bd) { bd = dd; best = i; }
+    }
+    if (best >= 0) return best;
+  }
+  return -1;
+}
+// Walking distances from one cell to a set of cells (8 directions, no cutting corners past shelves).
+function walkFrom(G, src, targets) {
+  const { gw, gh, ok, C } = G, N = gw * gh, dist = new Float64Array(N).fill(Infinity);
+  const left = new Set(targets); let remaining = left.size;
+  const hk = new Int32Array(N * 8 + 8), hv = new Float64Array(N * 8 + 8); let hn = 0;   // room for every way into every cell
+  const push = (i, v) => { let k = hn++; while (k > 0) { const p = (k - 1) >> 1; if (hv[p] <= v) break; hk[k] = hk[p]; hv[k] = hv[p]; k = p; } hk[k] = i; hv[k] = v; };
+  const pop = () => { const top = hk[0], v = hv[--hn], i = hk[hn]; let k = 0; for (;;) { let c = 2 * k + 1; if (c >= hn) break; if (c + 1 < hn && hv[c + 1] < hv[c]) c++; if (hv[c] >= v) break; hk[k] = hk[c]; hv[k] = hv[c]; k = c; } hk[k] = i; hv[k] = v; return top; };
+  dist[src] = 0; push(src, 0);
+  const D2 = Math.SQRT2 * C;
+  while (hn && remaining) {
+    const dv = hv[0], i = pop();
+    if (dv > dist[i]) continue;
+    if (left.has(i)) { left.delete(i); remaining--; }
+    const x = i % gw, y = (i - x) / gw;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+      const j = ny * gw + nx; if (!ok[j]) continue;
+      if (dx && dy && (!ok[y * gw + nx] || !ok[ny * gw + x])) continue;
+      const nd = dv + (dx && dy ? D2 : C);
+      if (nd < dist[j]) { dist[j] = nd; push(j, nd); }
+    }
+  }
+  return dist;
+}
+function walkPath(G, a, b) {                     // the cells of a shortest walk from a to b, for drawing
+  // full-precision costs: with rounded ones a step can look like an improvement forever
+  const { gw, gh, ok, C } = G, N = gw * gh, g = new Float64Array(N).fill(Infinity), from = new Int32Array(N).fill(-1);
+  const bx = b % gw, by = (b - bx) / gw, hcost = i => { const x = i % gw, y = (i - x) / gw, dx = Math.abs(x - bx), dy = Math.abs(y - by); return C * (Math.max(dx, dy) + (Math.SQRT2 - 1) * Math.min(dx, dy)); };
+  const open = [[hcost(a), a, 0]]; g[a] = 0;
+  const pushO = (f, i, gi) => { let k = open.length; open.push([f, i, gi]); while (k > 0) { const p = (k - 1) >> 1; if (open[p][0] <= f) break; [open[p], open[k]] = [open[k], open[p]]; k = p; } };
+  const popO = () => { const top = open[0], last = open.pop(); if (open.length) { open[0] = last; let k = 0; for (;;) { let c = 2 * k + 1; if (c >= open.length) break; if (c + 1 < open.length && open[c + 1][0] < open[c][0]) c++; if (open[c][0] >= open[k][0]) break; [open[c], open[k]] = [open[k], open[c]]; k = c; } } return top; };
+  while (open.length) {
+    const [, i, gi] = popO();
+    if (gi > g[i]) continue;                         // an older, longer way to this cell
+    if (i === b) break;
+    const x = i % gw, y = (i - x) / gw;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue;
+      const j = ny * gw + nx; if (!ok[j]) continue;
+      if (dx && dy && (!ok[y * gw + nx] || !ok[ny * gw + x])) continue;
+      const nd = g[i] + (dx && dy ? Math.SQRT2 * C : C);
+      if (nd < g[j] - 1e-9) { g[j] = nd; from[j] = i; pushO(nd + hcost(j), j, nd); }
+    }
+  }
+  const out = []; for (let i = b; i >= 0; i = from[i]) { out.push([(i % gw + 0.5) * C, (Math.floor(i / gw) + 0.5) * C]); if (i === a) break; }
+  return out.reverse();
+}
+
+// Where to stand for each item: beside the right face of its shelf, at its section.
+function placeItems(items) {
+  const m = state.marks, G = getWalkGrid();
+  const byCode = new Map(), blockOf = new Map();
+  for (const b of m.blocks) for (const c of b.codes) { blockOf.set(c, b); if (b.shelves && b.shelves[c]) byCode.set(c, b.shelves[c]); }
+  // typical step between neighbouring shelves, for spacing sections
+  const steps = [];
+  for (const b of m.blocks) if (b.shelves && (b.axis === 'h' || b.axis === 'v')) {
+    const cs = b.codes.filter(c => b.shelves[c]);
+    for (let i = 1; i < cs.length; i++) { const r1 = b.shelves[cs[i - 1]], r2 = b.shelves[cs[i]]; steps.push(b.axis === 'h' ? Math.abs((r1[1] + r1[3]) - (r2[1] + r2[3])) / 2 : Math.abs((r1[0] + r1[2]) - (r2[0] + r2[2])) / 2); }
+  }
+  steps.sort((a, b) => a - b);
+  const pitch = steps.length ? steps[steps.length >> 1] : 80, secPx = Math.max(6, pitch / 5);
+  const maxSec = {};
+  for (const it of items) { const p = pre(it.code), n = num(it.code); if (isNaN(n)) continue; const sh = p + (n % 2 ? n : n - 1); if (it.sec < 100) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); }
+  const out = [];
+  for (const it of items) {
+    const code = fixCode(it.code), p = pre(code), n = num(code), learned = validCode(code) && m.fixes && m.fixes[code + '|' + it.sec];
+    let pt = null, how = '', why = '';
+    if (learned) { pt = learned; how = 'where you found it before'; }
+    else if (!code || !p) why = 'No aisle';
+    else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
+    else {
+      const shelfCode = p + (n % 2 ? n : n - 1), r = byCode.get(shelfCode), b = blockOf.get(shelfCode);
+      if (r && b && (b.axis === 'h' || b.axis === 'v')) {
+        const H = b.axis === 'h';
+        // odd faces the shelf below it in number, even the one above; with no neighbour, the side with more floor
+        const other = n % 2 ? [p + (n - 2), -1, p + (n + 2), 1] : [p + (n + 1), -1, p + (n - 3), 1];
+        let side = 0;
+        for (let k = 0; k < 4 && !side; k += 2) {
+          const o = byCode.get(other[k]); if (!o) continue;
+          const toward = H ? Math.sign((o[1] + o[3]) - (r[1] + r[3])) : Math.sign((o[0] + o[2]) - (r[0] + r[2]));
+          side = toward * (other[k + 1] === -1 ? 1 : -1);
+        }
+        if (!side) {                           // the side with more walkable floor right beside it
+          const probe = s => { let k = 0; for (let t = 6; t <= 40; t += 6) { const [x, y] = H ? [(r[0] + r[2]) / 2, s < 0 ? r[1] - t : r[3] + t] : [s < 0 ? r[0] - t : r[2] + t, (r[1] + r[3]) / 2]; const i = Math.floor(y / G.C) * G.gw + Math.floor(x / G.C); if (G.ok[i]) k++; } return k; };
+          side = probe(1) >= probe(-1) ? 1 : -1;
+        }
+        const len = H ? r[2] - r[0] : r[3] - r[1], cnt = Math.max(2, Math.round(len / secPx), (maxSec[shelfCode] || 0) + 1), w = len / cnt;
+        const st = b.start || (H ? 'right' : 'bottom');
+        let t;                                // distance along the shelf from its left/top end
+        if (it.sec >= 100) t = st === 'right' || st === 'bottom' ? len + 12 : -12;    // end caps
+        else t = st === 'right' || st === 'bottom' ? len - (it.sec - 0.5) * w : (it.sec - 0.5) * w;
+        if (!b.start) how = 'section 1 end not set';
+        const off = 14;
+        pt = H ? [r[0] + t, side < 0 ? r[1] - off : r[3] + off] : [side < 0 ? r[0] - off : r[2] + off, r[1] + t];
+      } else if (r) {                         // a small box or display: anywhere beside it
+        let box = r;
+        const secs = new Set(items.filter(x => { const c = fixCode(x.code); return pre(c) === p && validCode(c) && (num(c) % 2 ? num(c) : num(c) - 1) === (n % 2 ? n : n - 1) && x.sec < 100; }).map(x => x.sec));
+        if (secs.size > 1) how = `its shelf isn't measured, so every section is at its label. In step 4, use "Draw the shelf for ${shelfCode}" to fix that`;
+        if (n % 2 === 0) { const nx = byCode.get(p + (n + 1)); if (nx) box = [Math.min(r[0], nx[0]), Math.min(r[1], nx[1]), Math.max(r[2], nx[2]), Math.max(r[3], nx[3])]; }
+        pt = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+      } else if (m.zones.cells[p] && m.zones.cells[p].size) {     // a pallet or display area you painted
+        const line = m.lines[p];
+        if (line && line.length) { pt = line[Math.min(line.length - 1, Math.max(0, n - 1))]; how = n > line.length ? 'past the end of its number line' : ''; }
+        else {
+          const cells = [...m.zones.cells[p]].map(k => k.split(',').map(Number)), cz = m.zones.cell;
+          const cx = cells.reduce((s, c) => s + c[0], 0) / cells.length, cy = cells.reduce((s, c) => s + c[1], 0) / cells.length;
+          pt = [(cx + 0.5) * cz, (cy + 0.5) * cz]; how = 'middle of its area: draw a number line in Displays to place it exactly';
+        }
+      } else {
+        const lab = codeOf(shelfCode) || codeOf(code);
+        if (lab) pt = [lab.x, lab.y]; else why = `${code} isn't on this map`;
+      }
+    }
+    const cell = pt ? snapCell(G, pt[0], pt[1]) : -1;
+    if (pt && cell < 0) why = 'No floor near it';
+    out.push({ it, code, x: pt && pt[0], y: pt && pt[1], cell: why ? -1 : cell, how, why });
+  }
+  return out;
+}
+
+// Shortest walk through every stop from a start to an end. rank says which stops must come before which:
+// every rank-0 stop, then every rank-1 stop, and so on (do-first, the rest, cold items, do-last).
+// Exact for small orders; otherwise many restarts of 2-opt and or-opt moves that keep the ranks in order.
+function bestOrder(D, n, s, e, rank) {
+  const rk = rank && rank.length === n ? rank : new Array(n).fill(0), d = (a, b) => D[a][b];
+  const cost = seq => { let c = d(s, seq[0]) + d(seq[seq.length - 1], e); for (let i = 1; i < seq.length; i++) c += d(seq[i - 1], seq[i]); return c; };
+  const inOrder = seq => { for (let i = 1; i < seq.length; i++) if (rk[seq[i]] < rk[seq[i - 1]]) return false; return true; };
+  if (n === 1) return { seq: [0], cost: cost([0]) };
+  if (n <= 12) {
+    const F = 1 << n, best = new Float64Array(F * n).fill(Infinity), par = new Int8Array(F * n).fill(-1), low = new Int8Array(F);
+    for (let mk = 0; mk < F; mk++) { let l = 99; for (let k = 0; k < n; k++) if (!(mk >> k & 1) && rk[k] < l) l = rk[k]; low[mk] = l; }
+    for (let j = 0; j < n; j++) if (rk[j] === low[0]) best[(1 << j) * n + j] = d(s, j);
+    for (let mk = 1; mk < F; mk++) for (let j = 0; j < n; j++) {
+      const v = best[mk * n + j]; if (!(mk >> j & 1) || v === Infinity) continue;
+      for (let k = 0; k < n; k++) { if (mk >> k & 1 || rk[k] !== low[mk]) continue; const m2 = mk | 1 << k, c = v + d(j, k); if (c < best[m2 * n + k]) { best[m2 * n + k] = c; par[m2 * n + k] = j; } }
+    }
+    let j = 0, bc = Infinity; for (let k = 0; k < n; k++) { const c = best[(F - 1) * n + k] + d(k, e); if (c < bc) { bc = c; j = k; } }
+    const seq = []; let mk = F - 1; while (j >= 0) { seq.push(j); const pj = par[mk * n + j]; mk ^= 1 << j; j = pj; }
+    return { seq: seq.reverse(), cost: bc };
+  }
+  let seed = 12345; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const improve = seq => {
+    for (let changed = true; changed;) {
+      changed = false;
+      const P = i => i < 0 ? s : i >= n ? e : seq[i];
+      for (let i = 0; i < n - 1; i++) for (let j = i + 1; j < n; j++) {      // reverse seq[i..j], inside one rank
+        if (rk[seq[i]] !== rk[seq[j]]) continue;
+        const delta = d(P(i - 1), P(j)) + d(P(i), P(j + 1)) - d(P(i - 1), P(i)) - d(P(j), P(j + 1));
+        if (delta < -1e-6) { seq.splice(i, j - i + 1, ...seq.slice(i, j + 1).reverse()); changed = true; }
+      }
+      for (let L = 1; L <= 3; L++) for (let i = 0; i + L <= n; i++) {          // move seq[i..i+L-1] elsewhere, either way round
+        const seg = seq.slice(i, i + L), rest = [...seq.slice(0, i), ...seq.slice(i + L)];
+        let bestC = cost(seq), bestSeq = null;
+        for (let k = 0; k <= rest.length; k++) for (const sg of [seg, [...seg].reverse()]) {
+          if (k === i && sg === seg) continue;
+          const cand = [...rest.slice(0, k), ...sg, ...rest.slice(k)];
+          if (!inOrder(cand)) continue;
+          const c = cost(cand);
+          if (c < bestC - 1e-6) { bestC = c; bestSeq = cand; }
+        }
+        if (bestSeq) { seq.splice(0, n, ...bestSeq); changed = true; }
+      }
+    }
+    return seq;
+  };
+  const ranks = [...new Set(rk)].sort((a, b) => a - b);
+  let best = null;
+  for (let r = 0; r < 24; r++) {
+    let seq = [];
+    if (r === 0) {                           // nearest neighbour from the start, a rank at a time
+      let cur = s;
+      for (const R of ranks) { const left = new Set([...Array(n).keys()].filter(k => rk[k] === R)); while (left.size) { let bj = -1, bd = Infinity; for (const k of left) if (d(cur, k) < bd) { bd = d(cur, k); bj = k; } seq.push(bj); left.delete(bj); cur = bj; } }
+    } else for (const R of ranks) { const g = [...Array(n).keys()].filter(k => rk[k] === R); for (let i = g.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [g[i], g[j]] = [g[j], g[i]]; } seq.push(...g); }
+    improve(seq);
+    const c = cost(seq);
+    if (!best || c < best.cost - 1e-6) best = { seq: [...seq], cost: c };
+  }
+  return best;
+}
+const sideNames = (pts, word) => {
+  const order = pts.map((p, i) => [p[0], i]).sort((a, b) => a[0] - b[0]).map(a => a[1]), names = [];
+  const tags = pts.length === 1 ? [''] : pts.length === 2 ? ['Left ', 'Right '] : pts.length === 3 ? ['Left ', 'Middle ', 'Right '] : null;
+  order.forEach((i, k) => { names[i] = tags ? tags[k] + word : `${word} ${k + 1}`; });
+  return names.map(t => t.charAt(0).toUpperCase() + t.slice(1));
+};
+const stopKey = st => st.items.map(p => p.it.id).join('+');
+const stopDone = st => st.items.every(p => state.order.done[p.it.id]);
+const stopWhere = st => st.items[0].code + (st.items.every(p => p.it.sec === st.items[0].it.sec) ? ` · section ${st.items[0].it.sec}` : '');
+function stopRank(st) {
+  const o = state.order, pins = st.items.map(p => o.pins[p.it.id]);
+  if (pins.includes('first')) return 0;
+  if (pins.includes('last')) return 3;
+  if (o.cold && st.items.some(p => p.it.cold)) return 2;
+  return 1;
+}
+// Re-plan after a change: from the last stop checked off if the shop has started, otherwise from the start
+function reroute() {
+  const o = state.order, r = o.result;
+  if (r && r.stops.some(stopDone)) { const last = [...r.stops].reverse().find(stopDone); return findRoute({ from: { x: last.x, y: last.y } }); }
+  return findRoute();
+}
+async function findRoute({ from = null } = {}) {
+  const o = state.order, m = state.marks;
+  if (!m.doors.length && !m.pickup) { o.note = 'This map needs a door to start from. Mark doors under Maps, step 3.'; renderPanel(); return; }
+  const prev = o.result;
+  o.busy = 'Measuring the floor'; o.note = ''; o.result = null; renderPanel(); await tick();
+  try {
+    const G = getWalkGrid();
+    const placed = placeItems(o.items);
+    const keep = from && prev ? prev.stops.filter(stopDone) : [];
+    const keptIds = new Set(keep.flatMap(st => st.items.map(p => p.it.id)));
+    const stops = [];
+    for (const p of placed) {                 // items a step or two apart are one stop
+      if (p.cell < 0 || keptIds.has(p.it.id) || (from && o.done[p.it.id])) continue;
+      const st = stops.find(x => Math.abs(x.x - p.x) <= 20 && Math.abs(x.y - p.y) <= 20);
+      if (st) st.items.push(p); else stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p] });
+    }
+    if (!stops.length && !keep.length) { o.busy = ''; o.note = 'None of the items could be placed on this map.'; renderPanel(); return; }
+    const doorNames = sideNames(m.doors, 'door'), checks = m.checkouts.map(r => [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]), checkNames = sideNames(checks, 'self-checkout');
+    let starts, ends;
+    if (from) starts = [{ pt: [from.x, from.y], name: 'where you are', kind: 'here' }];
+    else if (o.start === 'pickup' && m.pickup) starts = [{ pt: m.pickup, name: 'the pickup area', kind: 'pickup' }];
+    else if (/^door:\d+$/.test(o.start) && m.doors[+o.start.slice(5)]) { const k = +o.start.slice(5); starts = [{ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door' }]; }
+    else starts = m.doors.length ? m.doors.map((p, k) => ({ pt: p, name: 'the ' + doorNames[k].toLowerCase(), kind: 'door' })) : [{ pt: m.pickup, name: 'the pickup area', kind: 'pickup' }];
+    if (o.end === 'pickup' && m.pickup) ends = [{ pt: m.pickup, name: 'the pickup area', kind: 'pickup' }];
+    else if (/^check:\d+$/.test(o.end) && checks[+o.end.slice(6)]) { const k = +o.end.slice(6); ends = [{ pt: checks[k], name: 'the ' + checkNames[k].toLowerCase(), kind: 'checkout' }]; }
+    else ends = checks.length ? checks.map((p, k) => ({ pt: p, name: 'the ' + checkNames[k].toLowerCase(), kind: 'checkout' })) : [{ pt: null, name: '', kind: 'back' }];
+    const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length;
+    const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1])), ...m.doors.map(p => snapCell(G, p[0], p[1]))];
+    const D = cells.map(() => new Float64Array(cells.length));
+    for (let i = 0; i < cells.length; i++) {
+      o.busy = `Measuring walking distances (${i + 1} of ${cells.length})`; renderBusy(); if (i % 3 === 0) await tick();
+      const dist = cells[i] >= 0 ? walkFrom(G, cells[i], cells.filter(c => c >= 0)) : null;
+      for (let j = 0; j < cells.length; j++) D[i][j] = dist && cells[j] >= 0 ? dist[cells[j]] : Infinity;
+    }
+    for (let i = 0; i < cells.length; i++) for (let j = 0; j < i; j++) { const v = Math.min(D[i][j], D[j][i]); D[i][j] = D[j][i] = v; }
+    o.busy = 'Finding the shortest order'; renderBusy(); await tick();
+    // after the last stop: out the door you came in, or the nearest door
+    const exitOf = (si, ei) => {
+      if (starts[si].kind === 'door') { const k = m.doors.indexOf(starts[si].pt); return k >= 0 ? { cost: D[ei][X0 + k], door: k } : { cost: 0, door: -1 }; }
+      let bk = -1, bc = 0; m.doors.forEach((_, k) => { if (bk < 0 || D[ei][X0 + k] < bc) { bk = k; bc = D[ei][X0 + k]; } });
+      return { cost: bk < 0 ? 0 : bc, door: bk };
+    };
+    const rank = stops.map(stopRank), ranked = rank.some(r => r !== rank[0]);
+    const solve = rk => {
+      let best = null;
+      if (!n) return { seq: [], total: 0, si: 0, ei: null, exit: { cost: 0, door: -1 } };
+      for (let si = 0; si < starts.length; si++) for (let k = 0; k < ends.length; k++) {
+        const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, s = S0 + si, e = ei == null ? s : ei;
+        const r = bestOrder(D, n, s, e, rk), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
+        if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex };
+      }
+      return best;
+    };
+    const best = solve(rank), free = ranked && n > 1 ? solve(null) : best;
+    // the same trip in the app's list order, for comparison
+    let app = Infinity;
+    if (!from && n > 1) {
+      const appSeq = []; for (const p of placed) { const k = stops.findIndex(x => x.items.includes(p)); if (k >= 0 && !appSeq.includes(k)) appSeq.push(k); }
+      for (let si = 0; si < starts.length; si++) for (const end of ends) {
+        const s = S0 + si, ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
+        let c = D[s][appSeq[0]] + D[appSeq[appSeq.length - 1]][e] + (ei == null ? 0 : exitOf(si, ei).cost);
+        for (let i = 1; i < appSeq.length; i++) c += D[appSeq[i - 1]][appSeq[i]];
+        app = Math.min(app, c);
+      }
+    }
+    o.busy = 'Drawing the route'; renderBusy(); await tick();
+    const st0 = starts[best.si], en = ends[best.k] || ends[0];
+    const seqCells = [cells[S0 + best.si], ...best.seq.map(k => cells[k]), ...(best.ei == null ? (n && st0.kind !== 'here' ? [cells[S0 + best.si]] : []) : [cells[best.ei]]), ...(best.exit.door >= 0 && best.ei != null ? [cells[X0 + best.exit.door]] : [])];
+    const paths = [];
+    for (let i = 1; i < seqCells.length; i++) if (seqCells[i - 1] >= 0 && seqCells[i] >= 0) paths.push(walkPath(G, seqCells[i - 1], seqCells[i]));
+    const unreachable = best.seq.filter(k => !isFinite(D[S0 + best.si][k]));
+    o.result = {
+      stops: [...keep, ...best.seq.map(k => stops[k])], startName: st0.name, endName: en.kind === 'back' ? (st0.kind === 'door' ? st0.name : 'a door') : en.name,
+      total: best.total, free: free.total, app, paths, unplaced: placed.filter(p => p.cell < 0), unreachable: unreachable.length, from: !!from,
+      startPt: st0.kind === 'here' ? null : st0.pt, endPt: en.pt || null, exitPt: best.exit.door >= 0 ? m.doors[best.exit.door] : null,
+      check: { D: D.map(r => Array.from(r, v => Math.round(v * 10) / 10)), n, starts: starts.length, ends: realEnds.length, si: best.si, ei: best.ei, seq: best.seq, rank },
+    };
+    o.busy = ''; o.note = ''; o.open = null;
+  } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
+  renderPanel(); draw();
+}
+// "Not here?": the driver taps where they found it. The spot is saved with the map for that aisle and section.
+function startFix(items, kind) { state.sel.fixIds = items.map(it => it.id); state.sel.fixKind = kind; setMode('fix'); }
+function foundHere(pt) {
+  const o = state.order, m = state.marks, its = o.items.filter(it => (state.sel.fixIds || []).includes(it.id));
+  state.mode = 'pan'; cv.style.cursor = 'grab'; renderHint();
+  if (!its.length) return;
+  pushUndo();
+  let saved = 0;
+  for (const it of its) { const code = fixCode(it.code); if (validCode(code)) { m.fixes = { ...(m.fixes || {}), [code + '|' + it.sec]: [Math.round(pt.x), Math.round(pt.y)] }; saved++; } }
+  scheduleSave();
+  if (state.sel.fixKind === 'found') {
+    for (const it of its) o.done[it.id] = 1;
+    saveOrder();
+    flash(saved ? "Saved. Next time it's routed to this spot." : 'Checked off');
+    if (o.result) findRoute({ from: { x: pt.x, y: pt.y } }); else renderPanel();
+  } else {
+    flash(saved ? 'Placed. It goes on the route now.' : 'Placed');
+    saveOrder(); if (o.result) reroute(); else renderPanel();
+  }
+}
+function markStop(st, on) { for (const p of st.items) { if (on) state.order.done[p.it.id] = 1; else delete state.order.done[p.it.id]; } saveOrder(); renderPanel(); draw(); }
+function notHere(st) {
+  const groups = {};
+  for (const p of st.items) (groups[p.code + '|' + p.it.sec] = groups[p.code + '|' + p.it.sec] || []).push(p.it);
+  const keys = Object.keys(groups);
+  if (keys.length === 1) { startFix(groups[keys[0]], 'found'); return; }
+  const body = $('#dialogBody'), dlg = $('#dialog');
+  body.replaceChildren(el('h3', { text: 'Which one was somewhere else?' }),
+    ...keys.map(k => el('button', { cls: 'btn alt wide', text: groups[k].map(it => it.name || it.code).join(', '), on: { click: () => { dlg.classList.remove('on'); startFix(groups[k], 'found'); } } })),
+    el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } }));
+  dlg.classList.add('on');
+}
+function renderNextbar() {
+  const nb = $('#nextbar'); nb.replaceChildren();
+  const r = state.tab === 'shop' && state.map && state.order.result; if (!r) return;
+  const k = r.stops.findIndex(x => !stopDone(x));
+  if (k < 0) { nb.append(el('span', { cls: 'what' }, el('b', { text: 'All done' }), el('span', { text: `Head to ${r.endName}.` }))); return; }
+  const st = r.stops[k], names = st.items.map(p => (p.it.letter ? p.it.letter + ': ' : '') + (p.it.name || p.code));
+  nb.append(el('span', { cls: 'num', text: String(k + 1) }),
+    el('span', { cls: 'what' }, el('b', { text: stopWhere(st) }), el('span', { text: names[0].length > 60 ? names[0].slice(0, 58) + '…' : names[0] }), names.length > 1 ? el('span', { cls: 'note', text: `and ${names.length - 1} more here` }) : null),
+    el('button', { cls: 'btn alt small', text: 'Show', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
+    el('button', { cls: 'btn go small', text: 'Got it', on: { click: () => markStop(st, true) } }));
+}
+function renderBusy() { const b = $('#routeBusy'); if (b) b.textContent = state.order.busy; }
+
+function panelShop() {
+  const o = state.order, m = state.marks;
+  if (!o.loaded) { o.loaded = true; loadOrder(); }
+  const out = [el('div', { cls: 'row', style: 'justify-content:space-between;align-items:flex-start' },
+    el('div', {}, el('h2', { text: state.store.name || 'This store' }), el('p', { cls: 'note', text: state.store.sample ? 'Made-up sample store' : state.map.built ? 'Map made ' + fmtDate(state.map.built) : '' })),
+    el('button', { cls: 'btn alt small', text: 'Change store', on: { click: () => { closeStore(); renderAll(); } } }))];
+  if (o.reading) {
+    out.push(el('div', { cls: 'card' }, el('b', { id: 'readNote', text: o.reading.note }), el('p', { cls: 'note', text: 'The screenshots are read here on this phone and never uploaded.' })));
+    return out;
+  }
+  if (o.busy) { out.push(el('div', { cls: 'card' }, el('b', { id: 'routeBusy', text: o.busy }))); return out; }
+  const pick = (label, cls) => el('label', { cls: cls + ' file' }, label,
+    el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': label, on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) readOrder(fs); } } }));
+  const sampleOrder = state.store.sample ? el('button', { cls: 'btn alt', text: 'Use the sample order', on: { click: useSampleOrder } }) : null;
+  if (!o.items.length) {
+    getPairs().catch(() => { /* it loads again when screenshots are chosen */ });       // load the reader while screenshots are picked
+    out.push(el('div', { cls: 'card' }, el('h3', { text: 'Add the order' }),
+      el('p', { text: "Screenshots of the order's Shopping Preview in Spark: one long scrolling screenshot, or a few that overlap. The app reads each item's aisle and section." }),
+      el('div', { cls: 'row' }, pick('Choose screenshots', 'btn go big'), sampleOrder),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Type the items instead', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1 }); saveOrder(); renderPanel(); } } }),
+        el('button', { cls: 'linkbtn', text: 'How to take these screenshots', on: { click: () => openHelp('order') } }))));
+    if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
+    return out;
+  }
+  const r = o.result;
+  if (r) {
+    const left = r.stops.filter(x => !stopDone(x)).length, next = r.stops.findIndex(x => !stopDone(x));
+    const saved = isFinite(r.app) && r.app > 0 && isFinite(r.total) ? Math.round(100 * (1 - r.total / r.app)) : null;
+    const extra = isFinite(r.free) && r.free > 0 && r.total > r.free ? Math.round(100 * (r.total / r.free - 1)) : 0;
+    out.push(el('div', { cls: 'card' },
+      el('div', { cls: 'summary' }, el('b', { text: String(left) }), el('span', { text: left === r.stops.length ? `stops, from ${r.startName} to ${r.endName}` : `of ${r.stops.length} stops left, ending at ${r.endName}` })),
+      saved != null ? el('p', { text: saved > 0 ? `About ${saved}% less walking than going down Spark's list in order.` : "Spark's order is already about as short as it gets." }) : null,
+      extra > 0 ? el('p', { cls: 'note', text: `Your route options add about ${extra}% to the walk.` }) : null,
+      r.unreachable ? el('p', { cls: 'note bad', text: `${r.unreachable} stop${r.unreachable === 1 ? '' : 's'} couldn't be reached on the map's floor.` }) : null,
+      !left ? el('p', { text: `All done. Head to ${r.endName}.` }) : null,
+      el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Whole route', on: { click: () => fit() } }),
+        el('button', { cls: 'btn alt small', text: 'New order', on: { click: () => askDialog('Start a new order?', 'The item list and check marks for this order go away.', 'New order', () => { Object.assign(o, { items: [], result: null, done: {}, pins: {}, note: '', open: null, cold: settings.coldLast }); saveOrder(); renderAll(); }, 'Cancel', 'btn') } }))));
+    const list = el('ol', { cls: 'stops' });
+    r.stops.forEach((st, k) => {
+      const key = stopKey(st), done = stopDone(st), open = o.open === key, pinned = st.items.map(p => o.pins[p.it.id]).find(Boolean);
+      const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } saveOrder(); reroute(); };
+      list.append(el('li', { cls: (done ? 'done' : '') + (k === next ? ' next' : ''), 'data-stop': String(k) },
+        el('button', { cls: 'stopmain', 'aria-pressed': String(done), 'aria-label': `Stop ${k + 1}, ${stopWhere(st)}. ${done ? 'Checked off. Tap to undo.' : 'Tap to check off.'}`, on: { click: () => markStop(st, !done) } },
+          el('span', { cls: 'num', text: String(k + 1) }),
+          el('span', { cls: 'grow' }, el('b', { text: stopWhere(st) }),
+            ...st.items.map(p => el('span', { cls: 'item' }, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
+              el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
+              p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null)),
+            pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Done last' }) : null,
+            ...st.items.filter(p => p.how).map(p => el('span', { cls: 'note', text: `${p.code}: ${p.how}` })),
+            ...st.items.filter(p => p.it.check).map(p => el('span', { cls: 'note bad', text: `Check: the ${p.it.check}` })))),
+        el('button', { cls: 'btn alt small', text: open ? 'Less' : 'More', 'aria-expanded': String(open), 'aria-label': `More for stop ${k + 1}`, on: { click: () => { o.open = open ? null : key; renderPanel(); } } }),
+        open ? el('div', { cls: 'acts' },
+          el('button', { cls: 'btn alt small', text: 'Show on map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
+          el('button', { cls: 'btn alt small', text: 'Not here?', on: { click: () => notHere(st) } }),
+          !done ? el('button', { cls: 'btn alt small', text: "I'm here: plan the rest", on: { click: () => { markStop(st, true); findRoute({ from: { x: st.x, y: st.y } }); } } }) : null,
+          pinned !== 'first' ? el('button', { cls: 'btn alt small', text: 'Do first', on: { click: () => setPin('first') } }) : null,
+          pinned !== 'last' ? el('button', { cls: 'btn alt small', text: 'Do last', on: { click: () => setPin('last') } }) : null,
+          pinned ? el('button', { cls: 'btn alt small', text: 'Unpin', on: { click: () => setPin(null) } }) : null) : null));
+    });
+    out.push(el('p', { cls: 'note', text: 'Tap a stop to check it off. More has "Not here?" for an item that was somewhere else.' }), list);
+    if (r.unplaced.length) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'Not on the route' }),
+      ...r.unplaced.map(p => el('div', { cls: 'row' }, el('span', { cls: 'grow', text: `${p.it.name || 'Item'} (${p.code || 'no aisle'}): ${p.why}` }),
+        validCode(p.code) ? el('button', { cls: 'btn alt small', text: 'Place it on the map', on: { click: () => startFix([p.it], 'place') } }) : null))));
+  }
+  // the item list
+  const unsure = o.items.filter(it => it.check || !onMapCode(fixCode(it.code))).length;
+  const fix = el('details', { open: (o.itemsOpen != null ? o.itemsOpen : !r || unsure) ? true : undefined, on: { toggle: e => { o.itemsOpen = e.target.open; } } }, el('summary', { text: `Items (${o.items.length})${unsure ? `, ${unsure} to check` : ''}` }));
+  const rows = el('ul', { cls: 'list items' });
+  const nextLetter = l => ({ '': 'A', A: 'B', B: 'C', C: 'D', D: '' })[l || ''];
+  for (const it of o.items) {
+    const code = fixCode(it.code), onMap = onMapCode(code);
+    const upd = (k, v) => { it[k] = v; o.result = null; saveOrder(); };
+    rows.append(el('li', {},
+      el('input', { cls: 'in name', value: it.name, placeholder: 'Item', 'aria-label': 'Item name', on: { change: e => upd('name', e.target.value) } }),
+      el('label', { cls: 'mini' }, 'Aisle', el('input', { cls: 'in code' + (onMap ? '' : ' bad'), value: it.code, 'aria-label': 'Aisle', autocapitalize: 'characters', on: { change: e => { upd('code', fixCode(e.target.value)); delete it.read; delete it.check; renderPanel(); } } })),
+      el('label', { cls: 'mini' }, 'Section', el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, value: it.sec, 'aria-label': 'Section', on: { change: e => { upd('sec', Math.max(1, +e.target.value || 1)); if (it.check) { delete it.check; saveOrder(); renderPanel(); } } } })),
+      el('button', { cls: 'chip', 'aria-label': `Order letter: ${it.letter || 'none'}. Tap to change.`, on: { click: () => { upd('letter', nextLetter(it.letter)); if (!it.letter) delete it.letter; renderPanel(); } } }, it.letter ? el('span', { cls: 'letter ' + it.letter, text: it.letter }) : el('span', { text: 'Letter' })),
+      el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
+      el('button', { cls: 'btn alt small', text: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); o.result = null; saveOrder(); renderPanel(); draw(); } } }),
+      onMap ? null : el('span', { cls: 'note bad', text: !code ? 'Needs an aisle.' : !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. Fix the aisle if it was misread.` }),
+      onMap && it.read ? el('span', { cls: 'note', text: `Printed ${it.read.replace('read as ', '')}; taken as ${code}.` }) : null,
+      it.check ? el('span', { cls: 'note bad', text: `Check this one: the ${it.check}.` }) : null));
+  }
+  fix.append(el('p', { cls: 'note', text: `${o.readSecs ? `Read in ${o.readSecs} seconds. ` : ''}Check the aisles the reader picked up. A red box means that aisle isn't on this map.` }), rows,
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Add an item', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1 }); o.result = null; saveOrder(); renderPanel(); } } }),
+      pick('Read a different order', 'btn alt small'), sampleOrder));
+  out.push(fix);
+  // route options
+  const doorNames = sideNames(m.doors, 'door'), checks = m.checkouts.map(rr => [(rr[0] + rr[2]) / 2, (rr[1] + rr[3]) / 2]), checkNames = sideNames(checks, 'self-checkout');
+  const changed = () => { saveOrder(); if (o.result) reroute(); else renderPanel(); };
+  const chip = (on, text, f) => el('button', { cls: 'chip', 'aria-pressed': String(on), text, on: { click: f } });
+  const nCold = o.items.filter(it => it.cold).length;
+  const opts = el(r ? 'details' : 'div', r ? { open: o.optsOpen ? true : undefined, on: { toggle: e => { o.optsOpen = e.target.open; } } } : { cls: 'card' }, r ? el('summary', { text: 'Route options' }) : el('h3', { text: 'Route options' }),
+    el('label', { cls: 'switch' }, el('span', {}, 'Cold items last', el('small', { text: nCold ? `${nCold} item${nCold === 1 ? '' : 's'} in this order ${nCold === 1 ? 'is' : 'are'} tagged Perishable or marked Cold.` : 'No cold items in this order.' })),
+      el('input', { type: 'checkbox', role: 'switch', checked: o.cold ? true : undefined, on: { change: e => { o.cold = e.target.checked; changed(); } } })),
+    el('h3', { text: 'Start at' }),
+    el('div', { cls: 'chips' }, chip(o.start === 'auto', m.doors.length > 1 ? 'Best door' : doorNames[0] || 'Door', () => { o.start = 'auto'; changed(); }),
+      ...(m.doors.length > 1 ? m.doors.map((_, k) => chip(o.start === 'door:' + k, doorNames[k], () => { o.start = 'door:' + k; changed(); })) : []),
+      m.pickup ? chip(o.start === 'pickup', 'Pickup area', () => { o.start = 'pickup'; changed(); }) : null),
+    el('h3', { text: 'End at' }),
+    el('div', { cls: 'chips' }, checks.length ? chip(o.end === 'auto', checks.length > 1 ? 'Best self-checkout' : checkNames[0], () => { o.end = 'auto'; changed(); }) : chip(o.end === 'auto', 'Back to the door', () => { o.end = 'auto'; changed(); }),
+      ...(checks.length > 1 ? checks.map((_, k) => chip(o.end === 'check:' + k, checkNames[k], () => { o.end = 'check:' + k; changed(); })) : []),
+      m.pickup ? chip(o.end === 'pickup', 'Pickup area', () => { o.end = 'pickup'; changed(); }) : null),
+    el('p', { cls: 'note', text: 'Ending at a self-checkout counts the walk out to the door, so the start and end are picked together.' }));
+  out.push(opts);
+  if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
+  if (!r) out.push(el('button', { cls: 'btn go big wide', text: 'Find the route', on: { click: () => findRoute() } }));
+  return out;
+}
+async function useSampleOrder() {
+  try { const res = await fetch('sample/sample-order.png'); if (!res.ok) throw new Error('missing'); readOrder([new File([await res.blob()], 'sample-order.png', { type: 'image/png' })]); }
+  catch (e) { flash('Could not load the sample order'); }
+}
+
+function renderPanel() {
+  const k = viewKind();
+  if (k === 'page') { renderPage(); return; }
+  const f = k === 'work' ? panelShop : { map: panelMap, codes: panelCodes, doors: panelDoors, sections: panelSections, displays: panelDisplays, save: panelSave }[state.step];
+  panel.replaceChildren(...f().filter(Boolean));
+  $('#undoBtn').disabled = !state.undo.length;
+  if (k === 'work') { document.body.classList.toggle('shopping', !!state.order.result); renderNextbar(); keepAwake(); }
+}
+function renderProgress() {
+  const b = state.build; if (!b) return;
+  const bar = $('#buildBar'), ph = $('#buildPhase');
+  if (bar) bar.style.width = Math.round(b.pct) + '%';
+  if (ph) ph.textContent = b.phase;
+}
+
+function panelMap() {
+  const out = [el('h2', { text: state.map ? 'Store map' : 'Build a store map' })];
+  if (state.build && state.build.running) {
+    out.push(el('div', { cls: 'card' }, el('b', { id: 'buildPhase', text: state.build.phase || 'Starting' }), el('div', { cls: 'bar' }, el('i', { id: 'buildBar', style: `width:${state.build.pct}%` })),
+      el('p', { cls: 'note', text: 'Your screenshots are read right here on this device. Only the finished map and your marks get saved. Eight screenshots take about a minute on a laptop and a few minutes on a phone, so keep this screen open.' })));
+    return out;
+  }
+  if (state.build && state.build.error) out.push(el('div', { cls: 'card' }, el('b', { text: 'The map did not build' }), el('p', { text: state.build.error })));
+  if (state.map && state.build && state.build.done) {
+    const b = state.build;
+    out.push(el('div', { cls: 'stat' },
+      el('div', {}, el('b', { text: `${b.placed}/${b.total}` }), el('span', { text: 'screenshots lined up' })),
+      el('div', {}, el('b', { text: String(b.codes) }), el('span', { text: 'aisle codes placed' })),
+      el('div', {}, el('b', { text: String(state.marks.review.length) }), el('span', { text: 'codes to place by hand' }))));
+    if (b.cuts && b.cuts.length) {
+      const where = [...new Set(b.cuts.map(c => c.where))], said = where.length > 1 ? where.slice(0, -1).join(', ') + ' and ' + where[where.length - 1] : where[0];
+      out.push(el('div', { cls: 'card warn' }, el('b', { text: `Part of the store is missing at the ${said}` }),
+        el('p', { text: 'The floor runs off the edge of your screenshots there (outlined in red). Add a screenshot of that part, with some white space past the outer wall, then build again.' }),
+        el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Show me', on: { click: () => { const r = b.cuts[0].r; centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, Math.max(0.25, Math.min(0.6, state.view.s))); } } }))));
+    } else if (b.cuts) out.push(el('p', { cls: 'note', text: 'The outer walls are all inside your screenshots.' }));
+    if (b.unplaced.length) out.push(el('p', { text: `Left out: screenshot ${b.unplaced.join(', ')}. It shared too few aisle labels with the others. A zoomed-out overview is expected to be left out; for a zoomed-in shot, retake it with more overlap.` }));
+    if (b.flagged.length) out.push(el('p', { text: `Check screenshot ${b.flagged.join(', ')}: its overlap doesn't match its neighbours perfectly.` }));
+    if (b.pinned) out.push(el('p', { cls: 'note', text: `The blue item pin was painted out of ${b.pinned} screenshot${b.pinned === 1 ? '' : 's'}.` }));
+    if (b.buttons) out.push(el('p', { cls: 'note', text: `${b.buttons} leftover zoom button${b.buttons === 1 ? ' was' : 's were'} painted out.` }));
+    out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Next: review codes', on: { click: () => go('codes') } })));
+  } else if (state.map) {
+    out.push(el('p', { text: `${state.marks.codes.length} aisle codes on this map.` }), el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Review codes', on: { click: () => go('codes') } })));
+  }
+  out.push(el('h3', { text: state.map ? 'Start over from screenshots' : 'Screenshots' }),
+    el('p', { text: 'In the Walmart app, open the store map and zoom in until the aisle labels are readable. Keep that zoom for every shot, overlap each shot with the last so they share some labels, and get a little white space past the outer walls along the edges.' }));
+  const pick = el('label', { cls: 'btn file' }, 'Choose screenshots', el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Choose screenshots', on: { change: e => { addShots([...e.target.files]); e.target.value = ''; } } }));
+  out.push(el('div', { cls: 'row' }, pick, state.shots.length ? el('button', { cls: 'btn alt', text: 'Clear', on: { click: () => { state.shots = []; renderPanel(); } } }) : null));
+  if (state.shots.length) {
+    const grid = el('div', { cls: 'shots' });
+    state.shots.forEach((s, k) => grid.append(el('img', { src: s.thumb, alt: `Screenshot ${k + 1}`, cls: s.bad ? 'bad' : '' })));
+    out.push(el('p', { text: `${state.shots.length} screenshot${state.shots.length > 1 ? 's' : ''} added. You can add more and build again.` }), grid);
+    const s0 = state.shots[0], c = state.crop, autoOk = c.auto && s0.auto;
+    const b0 = bandRect(s0), pct = (v, of) => (v / of * 100).toFixed(2) + '%';
+    const crop = el('div', { cls: 'crop' }, el('img', { src: s0.thumb, alt: 'First screenshot' }),
+      el('div', { cls: 'band', style: `left:${pct(b0.x, s0.w)};top:${pct(b0.y, s0.h)};width:${pct(b0.w, s0.w)};height:${pct(b0.h, s0.h)}` }),
+      ...maskRects(s0).map(m => el('div', { cls: 'mask', style: `left:${pct(b0.x + m.x0, s0.w)};top:${pct(b0.y + m.y0, s0.h)};width:${pct(m.x1 - m.x0, s0.w)};height:${pct(m.y1 - m.y0, s0.h)}` })));
+    const slider = (label, key, min, max) => el('label', { cls: 'sl' }, `${label}: ${(c[key] * 100).toFixed(1)}%`,
+      el('input', { type: 'range', min, max, step: 0.1, value: (c[key] * 100).toFixed(1), on: { input: e => { c[key] = +e.target.value / 100; renderPanel(); } } }));
+    const note = autoOk ? 'Found from what moves between your screenshots: the red box is the map, dark boxes cover buttons that sit on top of it.'
+      : c.auto ? 'Add at least two screenshots from the same phone to find the map area automatically. Until then the box below is used.'
+      : 'Set by hand. The red band is the map; the dark box covers the zoom buttons.';
+    out.push(el('details', { open: !autoOk && state.shots.length > 1 ? true : undefined }, el('summary', { text: 'Map area in each screenshot' }),
+      el('div', { cls: 'row', style: 'align-items:flex-start;margin-top:8px' }, crop,
+        el('div', { style: 'flex:1;display:flex;flex-direction:column;gap:8px' },
+          el('p', { cls: 'note', text: note }),
+          el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: !c.auto, on: { change: e => { c.auto = !e.target.checked; renderPanel(); } } }), 'Set it by hand'),
+          ...(autoOk ? [] : [slider('Map starts', 'top', 3, 50), slider('Map ends', 'bottom', 50, 99),
+            el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: c.maskOn, on: { change: e => { c.maskOn = e.target.checked; renderPanel(); } } }), 'Cover the zoom buttons')])))));
+    out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: state.map ? 'Build again' : 'Build the map', on: { click: () => hasMarks() ? confirmRebuild() : buildMap() } })));
+  }
+  out.push(el('button', { cls: 'linkbtn', text: 'How to take the map screenshots', on: { click: () => openHelp('mapshots') } }));
+  return out;
+}
+
+function panelCodes() {
+  const m = state.marks, partly = m.codes.filter(r => r.st === 'p');
+  const out = [el('h2', { text: 'Aisle codes' }),
+    el('div', { cls: 'stat' },
+      el('div', {}, el('b', { text: String(m.codes.length) }), el('span', { text: 'on the map' })),
+      el('div', {}, el('b', { text: String(m.review.length) }), el('span', { text: 'to place' })),
+      el('div', {}, el('b', { text: String(partly.length) }), el('span', { text: 'to confirm' }))),
+    el('p', { cls: 'note', text: 'Red dots were read from the map, amber ones were only partly read, blue ones you placed. The map labels only odd numbers: an even code is the back of the shelf one lower, so J4 is the back of J3.' })];
+  const find = el('input', { type: 'text', placeholder: 'Find a code, like A13', 'aria-label': 'Find a code', autocapitalize: 'characters' });
+  const doFind = () => { const c = find.value.trim().toUpperCase(), r = codeOf(c); if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
+  find.addEventListener('keydown', e => { if (e.key === 'Enter') doFind(); });
+  out.push(el('div', { cls: 'row' }, find, el('button', { cls: 'btn alt', text: 'Find', on: { click: doFind } })));
+  const sc = state.sel.code && codeOf(state.sel.code);
+  if (sc) {
+    const nameIn = el('input', { type: 'text', value: sc.c, 'aria-label': 'Rename code', autocapitalize: 'characters' });
+    out.push(el('div', { cls: 'card' }, el('div', { cls: 'row' }, el('b', { text: sc.c, style: 'font-size:20px' }), el('span', { cls: 'tag', text: STATUS[sc.st] || sc.st })),
+      el('div', { cls: 'row' },
+        sc.st === 'p' ? el('button', { cls: 'btn', text: 'Looks right', on: { click: () => { pushUndo(); sc.st = 'u'; afterChange(); } } }) : null,
+        el('button', { cls: 'btn alt', text: 'Move', on: { click: () => setMode('place', { place: sc.c, queue: false }) } }),
+        el('button', { cls: 'btn danger', text: 'Delete', on: { click: () => { pushUndo(); m.codes = m.codes.filter(r => r !== sc); state.sel.code = null; afterChange(); } } })),
+      el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn alt', text: 'Rename', on: { click: () => {
+        const v = nameIn.value.trim().toUpperCase();
+        if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+        if (v !== sc.c && codeOf(v)) { flash(`${v} is already on the map`); return; }
+        pushUndo(); sc.c = v; m.review = m.review.filter(x => x !== v); state.sel.code = v; afterChange();
+      } } }))));
+  }
+  if (m.review.length) {
+    out.push(el('h3', { text: 'To place' }), el('p', { cls: 'note', text: 'The reader missed these. Tap one, then tap its label on the map. Skip any you never shop.' }),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Place them in order', on: { click: () => setMode('place', { place: m.review[0], queue: true }) } })));
+    const list = el('div', { cls: 'chips' });
+    for (const c of m.review) list.append(el('button', { cls: 'chip', 'aria-pressed': String(state.sel.place === c), text: c, on: { click: () => setMode('place', { place: c, queue: false }) } }));
+    list.append(el('button', { cls: 'chip', text: 'Clear this list', on: { click: () => { pushUndo(); m.review = []; afterChange(); } } }));
+    out.push(list);
+  }
+  if (partly.length) {
+    const list = el('div', { cls: 'chips' });
+    for (const r of partly) list.append(el('button', { cls: 'chip', text: r.c, on: { click: () => { state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }));
+    out.push(el('h3', { text: 'To confirm' }), el('p', { cls: 'note', text: 'Only part of these labels was read. Check that the dot sits on the right label.' }), list);
+  }
+  const addIn = el('input', { type: 'text', placeholder: 'Code, like Y11', 'aria-label': 'New code', autocapitalize: 'characters' });
+  out.push(el('details', {}, el('summary', { text: 'Add a code that is not listed' }),
+    el('div', { cls: 'row', style: 'margin-top:8px' }, addIn, el('button', { cls: 'btn alt', text: 'Tap to place', on: { click: () => {
+      const v = addIn.value.trim().toUpperCase();
+      if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+      setMode('place', { place: v, queue: false });
+    } } }))));
+  out.push(el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: state.showCodes, on: { change: e => { state.showCodes = e.target.checked; draw(); } } }), 'Show code dots'));
+  out.push(nextBtn('doors', 'Next: doors'));
+  return out;
+}
+
+function panelDoors() {
+  const m = state.marks;
+  const out = [el('h2', { text: 'Doors and self-checkout' }),
+    el('p', { text: 'Routes can start at any door you mark, so mark every entrance you might park by.' }),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn' + (state.mode === 'door' ? ' on' : ''), text: state.mode === 'door' ? 'Done marking doors' : 'Mark doors', on: { click: () => setMode(state.mode === 'door' ? 'pan' : 'door') } }))];
+  if (m.doors.length) {
+    const list = el('ul', { cls: 'list' });
+    m.doors.forEach(([x, y], i) => list.append(el('li', {}, el('span', { cls: 'grow', text: `Door ${i + 1}` }),
+      el('button', { cls: 'btn alt', text: 'Show', on: { click: () => centerOn(x, y, Math.max(state.view.s, 0.6)) } }),
+      el('button', { cls: 'btn danger', text: 'Remove', on: { click: () => { pushUndo(); m.doors.splice(i, 1); afterChange(); } } }))));
+    out.push(list);
+  } else out.push(el('p', { cls: 'note', text: 'No doors yet. The door icons on the map are the entrances.' }));
+  out.push(el('h3', { text: 'Pickup area (optional)' }), el('p', { text: 'Where you grab carts and drop off finished orders. Routes can start or end there.' }),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn' + (state.mode === 'pickup' ? ' on' : ''), text: m.pickup ? 'Move the pickup area' : 'Mark the pickup area', on: { click: () => setMode(state.mode === 'pickup' ? 'pan' : 'pickup') } }),
+      m.pickup ? el('button', { cls: 'btn alt', text: 'Show', on: { click: () => centerOn(m.pickup[0], m.pickup[1], Math.max(state.view.s, 0.6)) } }) : null,
+      m.pickup ? el('button', { cls: 'btn danger', text: 'Remove', on: { click: () => { pushUndo(); m.pickup = null; afterChange(); } } }) : null));
+  out.push(el('h3', { text: 'Self-checkout' }), el('p', { text: 'Routes can end at whichever self-checkout is closest. Drag a box over each self-checkout area; a store can have several.' }),
+    el('div', { cls: 'row' },
+      el('button', { cls: 'btn' + (state.mode === 'box' ? ' on' : ''), text: state.mode === 'box' ? 'Done drawing' : (m.checkouts.length ? 'Draw another box' : 'Draw a box'), on: { click: () => setMode(state.mode === 'box' ? 'pan' : 'box') } })));
+  if (m.checkouts.length) {
+    const list = el('ul', { cls: 'list' });
+    m.checkouts.forEach((co, i) => list.append(el('li', {}, el('span', { cls: 'grow', text: `Self-checkout ${i + 1}` }),
+      el('button', { cls: 'btn alt', text: 'Show', on: { click: () => { const box = viewer.getBoundingClientRect(), s = Math.min(1.2, 0.6 * Math.min(box.width / Math.max(1, co[2] - co[0]), box.height / Math.max(1, co[3] - co[1]))); centerOn((co[0] + co[2]) / 2, (co[1] + co[3]) / 2, s); } } }),
+      el('button', { cls: 'btn danger', text: 'Remove', on: { click: () => { pushUndo(); m.checkouts.splice(i, 1); afterChange(); } } }))));
+    out.push(list);
+  } else out.push(el('p', { cls: 'note', text: 'Not marked yet.' }));
+  out.push(nextBtn('sections', 'Next: sections'));
+  return out;
+}
+
+function panelSections() {
+  const m = state.marks;
+  if (state.map && m.codes.length && (m.blocksV !== 2 || m.blocksSig !== blockSig(m.codes))) {   // codes placed or moved since grouping
+    try { const r = regroup(); if (r.had) state.regrouped = state.regrouped || r; scheduleSave(); } catch (e) { /* keep the old groups */ }
+  }
+  const runs = m.blocks.filter(b => b.axis === 'h' || b.axis === 'v'), small = m.blocks.filter(b => !(b.axis === 'h' || b.axis === 'v'));
+  const answered = runs.filter(b => b.start).length;
+  const out = [el('h2', { text: 'Where section 1 starts' }),
+    el('p', { text: 'Each group is shelves side by side that run the same way, so one answer covers the group. Show a group, then pick the end where section 1 is. Skip any you never shop.' }),
+    el('p', { cls: 'note', text: `${answered} of ${runs.length} groups answered. Left, right, top and bottom are as the map shows them on screen; a "1" marks each answer on every shelf.` })];
+  if (state.regrouped) {
+    const r = state.regrouped, left = runs.filter(b => !b.start).length;
+    out.push(el('div', { cls: 'card' }, el('b', { text: 'Shelves are now grouped by which way they run' }),
+      el('p', { text: `${r.kept} group${r.kept === 1 ? '' : 's'} kept your earlier answer. ${left} still need${left === 1 ? 's' : ''} one, mostly because the old answer pointed across the shelves instead of along them.` }),
+      el('button', { cls: 'btn alt', text: 'Got it', on: { click: () => { state.regrouped = null; renderPanel(); } } })));
+  }
+  const bulk = (axis, st) => { pushUndo(); let n = 0; for (const b of runs) if (!b.start && b.axis === axis) { b.start = st; n++; } flash(n ? `Set ${n} group${n === 1 ? '' : 's'}` : 'Nothing left to set'); afterChange(); };
+  if (runs.some(b => !b.start)) out.push(el('div', { cls: 'card' }, el('b', { text: 'Answer the rest at once' }),
+    el('p', { cls: 'note', text: "Sets every group you haven't answered yet. Then fix the few that differ." }),
+    el('div', { cls: 'row' }, el('span', { cls: 'grow', text: 'Left-right shelves' }),
+      el('button', { cls: 'chip', text: 'Left', on: { click: () => bulk('h', 'left') } }), el('button', { cls: 'chip', text: 'Right', on: { click: () => bulk('h', 'right') } })),
+    el('div', { cls: 'row' }, el('span', { cls: 'grow', text: 'Up-down shelves' }),
+      el('button', { cls: 'chip', text: 'Top', on: { click: () => bulk('v', 'top') } }), el('button', { cls: 'chip', text: 'Bottom', on: { click: () => bulk('v', 'bottom') } }))));
+  const item = b => {
+    const n = b.codes.length, name = n === 1 ? b.codes[0] : `${b.codes[0]} to ${b.codes[n - 1]}`;
+    const ends = b.axis === 'h' ? [['left', 'Left'], ['right', 'Right']] : b.axis === 'v' ? [['top', 'Top'], ['bottom', 'Bottom']] : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
+    const how = b.axis === 'h' ? 'run left to right' : b.axis === 'v' ? 'run up and down' : 'small or unclear';
+    const set = v => { pushUndo(); b.start = b.start === v ? null : v; state.sel.block = b.id; afterChange(); };
+    const turn = () => {
+      pushUndo();
+      const to = b.axis === 'h' ? 'v' : 'h', first = b.codes[0];
+      m.turn = { ...(m.turn || {}) }; for (const c of b.codes) m.turn[c] = to;
+      regroup();
+      const nb = m.blocks.find(x => x.codes.includes(first)); state.sel.block = nb ? nb.id : null;
+      afterChange();
+    };
+    return el('li', { 'aria-current': b.id === state.sel.block ? 'true' : undefined },
+      el('span', { cls: 'grow' }, el('b', { text: name }), el('span', { cls: 'note', text: ` · ${n} shel${n === 1 ? 'f' : 'ves'} · ${how}` })),
+      el('button', { cls: 'btn alt', text: 'Show', on: { click: () => {
+        state.sel.block = b.id; const r = blockRect(b); if (!r) return;
+        const box = viewer.getBoundingClientRect(), sc = Math.min(1.2, 0.8 * Math.min(box.width / Math.max(40, r[2] - r[0]), box.height / Math.max(40, r[3] - r[1])));
+        centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, sc); renderPanel();
+      } } }),
+      el('div', { cls: 'chips', style: 'width:100%' }, ...ends.map(([v, t]) => el('button', { cls: 'chip', 'aria-pressed': String(b.start === v), text: t, on: { click: () => set(v) } })),
+        b.axis === 'h' || b.axis === 'v' ? el('button', { cls: 'linkbtn', text: b.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }) : null,
+        ...((b.axis === 'x' && n <= 3) || n === 1 ? b.codes.map(c => el('button', { cls: 'linkbtn', text: `Draw the shelf for ${c}`, on: { click: () => {
+          state.sel.block = b.id; const r0 = blockRect(b);
+          if (r0) { const box = viewer.getBoundingClientRect(); centerOn((r0[0] + r0[2]) / 2, (r0[1] + r0[3]) / 2, Math.min(0.8, state.view.s * 1.5)); }
+          setMode('shelfbox', { fixCode: c });
+        } } })) : [])));
+  };
+  const list = el('ul', { cls: 'list' });
+  for (const b of runs) list.append(item(b));
+  out.push(list);
+  if (small.length) {
+    const sl = el('ul', { cls: 'list' });
+    for (const b of small) sl.append(item(b));
+    out.push(el('details', {}, el('summary', { text: `Small boxes and unclear spots (${small.length}, optional)` }),
+      el('p', { cls: 'note', text: 'End caps, small fixtures and checkout lanes. Answer any that matter to you.' }), sl));
+  }
+  out.push(nextBtn('displays', 'Next: displays'));
+  return out;
+}
+
+function panelDisplays() {
+  const m = state.marks, z = m.zones, codes = [...new Set([...ZONES.map(x => x[0]), ...Object.keys(z.cells), ...Object.keys(m.lines)])];
+  const out = [el('h2', { text: 'Display zones' }),
+    el('p', { text: 'Item codes like GR1 or FT2 in Spark are displays and pallets. They move, so paint roughly where each kind usually sits.' })];
+  const chips = el('div', { cls: 'chips' });
+  for (const c of codes) {
+    const info = ZONES.find(x => x[0] === c), n = (z.cells[c] && z.cells[c].size) || 0;
+    chips.append(el('button', { cls: 'chip', 'aria-pressed': String(state.sel.zone === c), on: { click: () => { state.sel.zone = c; renderPanel(); renderHint(); } } },
+      el('span', { cls: 'sw', style: `background:${zoneColor(c)}` }), `${c}${info ? ' ' + info[1].toLowerCase() : ''}`, n ? el('span', { cls: 'tag', text: String(n) }) : null));
+  }
+  const other = el('input', { type: 'text', placeholder: 'Other code, like MW', 'aria-label': 'Other display code', autocapitalize: 'characters', maxlength: 3 });
+  out.push(chips, el('div', { cls: 'row' }, other, el('button', { cls: 'btn alt', text: 'Add', on: { click: () => { const v = other.value.trim().toUpperCase(); if (!/^[A-Z]{2,3}$/.test(v)) { flash('Use two or three letters'); return; } z.cells[v] = z.cells[v] || new Set(); state.sel.zone = v; renderPanel(); } } })));
+  const tool = (mode, text) => el('button', { cls: 'btn' + (state.mode === mode ? ' on' : ' alt'), text, on: { click: () => setMode(state.mode === mode ? 'pan' : mode) } });
+  out.push(el('div', { cls: 'row' }, tool('paint', 'Paint'), tool('erase', 'Erase'), tool('line', 'Number line'), state.mode !== 'pan' ? el('button', { cls: 'btn alt', text: 'Move map', on: { click: () => setMode('pan') } }) : null));
+  const line = m.lines[state.sel.zone] || [];
+  out.push(el('p', { cls: 'note', text: `Number line for ${state.sel.zone}: ${line.length ? line.length + ' points, starting at display 1' : 'none. Optional: if these displays run in a row, tap them in number order.'}` }));
+  if (line.length) out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Remove last point', on: { click: () => { pushUndo(); line.pop(); afterChange(); } } }), el('button', { cls: 'btn alt', text: 'Clear line', on: { click: () => { pushUndo(); delete m.lines[state.sel.zone]; afterChange(); } } })));
+  if (z.cells[state.sel.zone] && z.cells[state.sel.zone].size) out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn danger', text: `Clear ${state.sel.zone} squares`, on: { click: () => { pushUndo(); z.cells[state.sel.zone] = new Set(); afterChange(); } } })));
+  out.push(el('label', { cls: 'sl' }, `Grid square: ${z.cell} map pixels`,
+    el('input', { type: 'range', min: 16, max: 96, step: 4, value: z.cell, on: { change: e => {
+      pushUndo();
+      const old = z.cell, nw = +e.target.value;
+      for (const [k, s] of Object.entries(z.cells)) z.cells[k] = new Set([...s].map(key => { const [i, j] = key.split(',').map(Number); return Math.floor((i + 0.5) * old / nw) + ',' + Math.floor((j + 0.5) * old / nw); }));
+      z.cell = nw; afterChange();
+    } } })));
+  out.push(nextBtn('save', 'Next: save'));
+  return out;
+}
+
+function panelSave() {
+  const m = state.marks, nameIn = el('input', { type: 'text', value: state.store.name, placeholder: 'Store name, like Logan Supercenter', 'aria-label': 'Store name' });
+  nameIn.addEventListener('change', () => { state.store.name = nameIn.value.trim(); renderSteps(); scheduleSave(); });
+  const zonesPainted = Object.values(m.zones.cells).filter(s => s.size).length;
+  const out = [el('h2', { text: 'Finish' }), el('label', { cls: 'sl' }, 'Store name', nameIn)];
+  if (!state.map) { out.push(el('p', { text: 'Build a map in step 1 first.' })); return out; }
+  const check = el('ul', { cls: 'list' });
+  const item = (ok, text) => check.append(el('li', {}, el('span', { cls: 'tag', text: ok ? 'Done' : 'Open' }), el('span', { cls: 'grow', text })));
+  item(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All listed codes placed');
+  item(m.doors.length > 0, `${m.doors.length} door${m.doors.length === 1 ? '' : 's'} marked`);
+  item(m.checkouts.length > 0, m.checkouts.length ? `${m.checkouts.length} self-checkout area${m.checkouts.length === 1 ? '' : 's'} marked` : 'Self-checkout not marked');
+  { const runs = m.blocks.filter(b => b.axis === 'h' || b.axis === 'v'); item(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} shelf groups answered`); }
+  item(zonesPainted > 0, `${zonesPainted} display zone${zonesPainted === 1 ? '' : 's'} painted`);
+  out.push(check, el('p', { cls: 'note', text: saveText() }));
+  out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
+  out.push(el('h3', { text: 'Share or back up' }), el('p', { text: 'A map file holds the map and every mark. Send it to another driver, or keep it somewhere safe.' }),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Share map file', on: { click: () => shareOpenMap() } }),
+      el('button', { cls: 'btn alt', text: 'Save map picture', on: { click: exportPng } })));
+  if (state.store.id) out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn danger', text: 'Delete this map', on: { click: confirmDelete } })));
+  return out;
+}
+function nextBtn(step, text) { return el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text, on: { click: () => go(step) } })); }
+
+// ---------- saving, on this phone ----------
+let saveTimer = 0, savePending = false;
+function saveText() {
+  if (state.saving.err) return 'Last save failed: ' + state.saving.err;
+  if (state.saving.busy) return 'Saving';
+  if (state.saving.last) return 'Saved on this phone at ' + new Date(state.saving.last).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.';
+  return 'Not saved yet';
+}
+function setSaveState() {
+  const s = $('#saveState');
+  s.textContent = !state.map || state.tab === 'help' ? '' : state.saving.err ? 'Save failed' : state.saving.busy ? 'Saving' : state.saving.last ? 'Saved' : 'Not saved yet';
+  s.classList.toggle('bad', !!state.saving.err);
+}
+function scheduleSave(now) {
+  setSaveState();
+  if (!state.map) return;
+  clearTimeout(saveTimer); savePending = true;
+  saveTimer = setTimeout(() => { savePending = false; saveStore(); }, now ? 0 : 1200);
+}
+// write a waiting save right away (leaving the map, closing the app); the doc is read before anything else can change it
+function flushSave() {
+  if (!savePending) return;
+  clearTimeout(saveTimer); savePending = false;
+  if (!state.map || !state.map.asset || !state.store.id) { saveStore(); return; }
+  const doc = serialize(); doc.thumb = state.store.thumb || ''; if (state.store.sample) doc.sample = 1;
+  DB.put('stores', state.store.id, doc).then(() => { state.saving.last = Date.now(); setSaveState(); }).catch(e => { state.saving.err = (e && e.message) || 'unknown error'; setSaveState(); });
+  touchRecent(state.store.id);
+}
+addEventListener('pagehide', flushSave);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+function mapCanvas() {
+  if (state.map.src instanceof HTMLCanvasElement) return state.map.src;
+  const c = canvasOf(state.map.w, state.map.h); c.getContext('2d').drawImage(state.map.src, 0, 0); return c;
+}
+function makeThumb(c) {
+  const w = 480, h = Math.max(1, Math.round(c.height * w / c.width)), t = canvasOf(w, h), g = t.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.imageSmoothingQuality = 'high'; g.drawImage(c, 0, 0, w, h);
+  return t.toDataURL('image/jpeg', 0.72);
+}
+function serialize(withImage) {
+  const m = state.marks;
+  return {
+    v: 2, app: 'shopping-for-strangers', name: state.store.name || 'Unnamed store', saved: Date.now(),
+    map: { asset: state.map.asset || null, w: state.map.w, h: state.map.h, clean: 1, built: state.map.built || Date.now() },
+    codes: m.codes.map(r => [r.c, Math.round(r.x * 10) / 10, Math.round(r.y * 10) / 10, r.st]),
+    review: m.review, doors: m.doors, checkouts: m.checkouts, pickup: m.pickup || null, fixes: m.fixes || {},
+    blocks: m.blocks.map(b => ({ id: b.id, prefix: b.prefix, codes: b.codes, axis: b.axis, start: b.start, ...(b.shelves ? { shelves: b.shelves } : {}) })),
+    blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
+    zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
+    lines: m.lines,
+    ...(withImage ? { mapImage: withImage } : {}),
+  };
+}
+const pt2 = p => Array.isArray(p) && p.length === 2 && p.every(v => isFinite(+v)) ? p.map(Number) : null;
+function deserialize(d) {
+  const marks = unpack({
+    codes: (d.codes || []).map(([c, x, y, st]) => ({ c: String(c), x: +x, y: +y, st: String(st || 'r') })),
+    review: (d.review || []).map(String), doors: (d.doors || []).map(pt2).filter(Boolean),
+    checkouts: (Array.isArray(d.checkouts) ? d.checkouts : d.checkout ? [d.checkout] : []).filter(r => Array.isArray(r) && r.length === 4).map(r => r.map(Number)),
+    pickup: pt2(d.pickup), fixes: Object.fromEntries(Object.entries(d.fixes || {}).map(([k, p]) => [String(k), pt2(p)]).filter(([, p]) => p)),
+    blocks: (d.blocks || []).map(b => ({ id: String(b.id), prefix: String(b.prefix), codes: (b.codes || []).map(String), axis: ['h', 'v', 'x', 'row', 'col'].includes(b.axis) ? b.axis : 'x', start: ['left', 'right', 'top', 'bottom'].includes(b.start) ? b.start : null,
+      ...(b.shelves && typeof b.shelves === 'object' ? { shelves: Object.fromEntries(Object.entries(b.shelves).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])) } : {}) })),
+    blocksV: d.blocksV === 2 ? 2 : 1, blocksSig: String(d.blocksSig || ''), turn: Object.fromEntries(Object.entries(d.turn || {}).filter(([, o]) => o === 'h' || o === 'v')),
+    shelfFix: Object.fromEntries(Object.entries(d.shelfFix || {}).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])),
+    zones: d.zones || { cell: 36, cells: {} }, lines: d.lines || {},
+  });
+  return marks;
+}
+async function saveStore() {
+  if (!state.map) return;
+  if (state.saving.busy) { state.saving.again = true; return; }
+  state.saving.busy = true; state.saving.err = ''; setSaveState(); refreshSaveNote();
+  try {
+    if (!state.map.asset) {
+      const c = mapCanvas(), blob = await toBlob(c, 'image/png'), id = newId();
+      await DB.put('blobs', id, { type: blob.type || 'image/png', buf: await blob.arrayBuffer() });
+      state.map.asset = id;
+      state.store.thumb = makeThumb(c);
+    }
+    if (!state.store.id) state.store.id = newId();
+    const doc = serialize(); doc.thumb = state.store.thumb || '';
+    if (state.store.sample) doc.sample = 1;
+    await DB.put('stores', state.store.id, doc);
+    touchRecent(state.store.id);
+    state.saving.last = Date.now();
+    for (const a of state.staleAssets.splice(0)) if (a !== state.map.asset) { try { await DB.del('blobs', a); } catch (e) { /* an orphaned picture is harmless */ } }
+    askPersist();
+  } catch (e) {
+    state.saving.err = e && e.name === 'QuotaExceededError' ? 'this phone is out of storage space' : (e && e.message) || 'unknown error';
+  }
+  state.saving.busy = false; setSaveState(); refreshSaveNote();
+  if (state.saving.again) { state.saving.again = false; saveStore(); }
+  else listStores();
+}
+function refreshSaveNote() { if (viewKind() === 'edit' && state.step === 'save') renderPanel(); }
+let storeList = null;
+async function listStores() {
+  try {
+    const all = await DB.all('stores'), recent = recentIds();
+    storeList = all.map(([id, d]) => ({ id, name: String(d.name || 'Unnamed store'), saved: +d.saved || 0, built: +(d.map && d.map.built) || +d.saved || 0,
+      codes: (d.codes || []).length, doors: (d.doors || []).length, thumb: typeof d.thumb === 'string' && d.thumb.startsWith('data:image/') ? d.thumb : '', sample: !!d.sample }))
+      .sort((a, b) => { const ra = recent.indexOf(a.id), rb = recent.indexOf(b.id); return (ra < 0 ? 1e9 : ra) - (rb < 0 ? 1e9 : rb) || b.saved - a.saved; });
+  } catch (e) { storeList = []; storageNote = 'This browser is not letting the app save anything. Private browsing can do that.'; }
+  if (viewKind() === 'page') renderPage();
+}
+let storageNote = '';
+async function loadImage(src) { const img = new Image(); img.src = src; await img.decode(); return img; }
+async function openStore(id, { tab = 'shop', step = 'codes' } = {}) {
+  flushSave();
+  try {
+    const d = await DB.get('stores', id);
+    if (!d) { flash('That map is gone'); listStores(); return false; }
+    const b = d.map && d.map.asset ? await DB.get('blobs', d.map.asset) : null;
+    if (!b) { flash('This map has no saved picture'); return false; }
+    const url = URL.createObjectURL(new Blob([b.buf], { type: b.type || 'image/png' }));
+    const img = await loadImage(url);
+    let src = img, asset = d.map.asset, cleaned = 0;
+    if (!d.map.clean) {                         // maps made before leftover zoom buttons were removed
+      try { const c = canvasOf(img.naturalWidth, img.naturalHeight); c.getContext('2d').drawImage(img, 0, 0); cleaned = cleanButtons(c); if (cleaned) { src = c; asset = null; } } catch (e) { cleaned = 0; }
+    }
+    if (state.mode !== 'pan') { state.mode = 'pan'; cv.style.cursor = 'grab'; }
+    setMap({ src, w: +d.map.w || img.naturalWidth, h: +d.map.h || img.naturalHeight, asset, clean: 1, built: +d.map.built || +d.saved || 0, url });
+    if (cleaned) state.staleAssets.push(d.map.asset);
+    state.marks = deserialize(d); state.store = { id, name: String(d.name || ''), thumb: d.thumb || '', sample: !!d.sample }; state.undo = [];
+    const re = upgradeBlocks();
+    state.build = null; state.shots = []; state.saving = { busy: false, again: false, last: +d.saved || 0, err: '' };
+    touchRecent(id);
+    if (tab === 'maps') { state.editing = true; state.step = step; state.tab = 'maps'; }
+    else { state.editing = false; state.tab = 'shop'; }
+    try { history.replaceState(null, '', '#' + state.tab); } catch (e) { /* no matter */ }
+    $('#empty').style.display = 'none';
+    state.view.auto = true;
+    renderAll(); fit();
+    if (cleaned) flash(`Removed ${cleaned} leftover zoom button${cleaned === 1 ? '' : 's'} from the map`);
+    if (re || !d.map.clean) scheduleSave(true);
+    return true;
+  } catch (e) { flash('Could not open that map'); return false; }
+}
+function closeStore() {
+  flushSave();
+  setMap(null); state.marks = blankMarks(); state.store = { id: null, name: '', thumb: '' }; state.build = null; state.shots = []; state.undo = [];
+  state.saving = { busy: false, again: false, last: 0, err: '' }; state.editing = false; state.view.auto = true;
+  $('#empty').style.display = '';
+}
+function newMap() { closeStore(); state.editing = true; state.step = 'map'; state.tab = 'maps'; try { history.replaceState(null, '', '#maps'); } catch (e) { /* no matter */ } renderAll(); $('#main').scrollTop = 0; }
+function askDialog(title, text, okText, onOk, cancelText = 'Cancel', okCls = 'btn danger') {
+  const body = $('#dialogBody'), dlg = $('#dialog');
+  body.replaceChildren(el('h3', { text: title }), el('p', { text }),
+    el('div', { cls: 'row' }, el('button', { cls: okCls, text: okText, on: { click: () => { dlg.classList.remove('on'); onOk(); } } }),
+      el('button', { cls: 'btn alt', text: cancelText, on: { click: () => dlg.classList.remove('on') } })));
+  dlg.classList.add('on');
+  const first = body.querySelector('button'); if (first) first.focus();
+}
+function hasMarks() {
+  const m = state.marks;
+  return !!state.map && (m.doors.length > 0 || m.checkouts.length > 0 || m.blocks.some(b => b.start) || Object.values(m.zones.cells).some(s => s.size) || Object.values(m.lines).some(l => l.length) || m.codes.some(r => r.st === 'u'));
+}
+function confirmRebuild() {
+  askDialog('Build the map again?', 'The new map replaces this one, and the marks you made on it (doors, self-checkouts, sections, displays and codes you placed) start over.', 'Build again', buildMap, 'Keep this map', 'btn');
+}
+async function deleteStore(id, name) {
+  askDialog(`Delete ${name || 'this map'}?`, 'This removes the map and all its marks from this phone. Share the map file first if you might want it back.', 'Delete', async () => {
+    try {
+      const d = await DB.get('stores', id);
+      await DB.del('stores', id);
+      if (d && d.map && d.map.asset) { try { await DB.del('blobs', d.map.asset); } catch (e) { /* an orphaned picture is harmless */ } }
+      try { localStorage.removeItem('sfs-order-' + id); } catch (e) { /* no matter */ }
+    } catch (e) { flash('Delete failed'); return; }
+    if (state.store.id === id) { closeStore(); renderAll(); draw(); }
+    flash('Deleted'); listStores();
+  }, 'Keep it');
+}
+function confirmDelete() { deleteStore(state.store.id, state.store.name); }
+const blobToDataUrl = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
+async function mapFileFor(id) {
+  const d = await DB.get('stores', id);
+  if (!d) throw new Error('That map is gone');
+  const b = await DB.get('blobs', d.map.asset);
+  if (!b) throw new Error('This map has no saved picture');
+  const { thumb, sample, ...rest } = d;
+  rest.map = { ...rest.map, asset: null };
+  const json = JSON.stringify({ ...rest, mapImage: await blobToDataUrl(new Blob([b.buf], { type: b.type || 'image/png' })), exported: Date.now() });
+  return { name: d.name || 'Store', json };
+}
+function downloadBlob(blob, filename) {
+  const a = el('a', { href: URL.createObjectURL(blob), download: filename });
+  document.body.append(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+// Phones share some file types and not others, so try the map file as JSON, then as text, then save it
+async function shareMap(id) {
+  let f;
+  try { f = await mapFileFor(id); } catch (e) { flash(e.message || 'Could not make the map file'); return; }
+  const base = slug(f.name) + '-map';
+  for (const [ext, type] of [['json', 'application/json'], ['txt', 'text/plain']]) {
+    const file = new File([f.json], `${base}.${ext}`, { type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: `${f.name} map` }); return; }
+      catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+  }
+  downloadBlob(new Blob([f.json], { type: 'application/json' }), `${base}.json`);
+  flash('Map file saved to your downloads');
+}
+async function shareOpenMap() {
+  if (!state.store.id || !state.map.asset) { await saveStore(); }
+  if (state.store.id) shareMap(state.store.id);
+}
+async function exportPng() {
+  if (!state.map) return;
+  try { downloadBlob(await toBlob(mapCanvas()), slug(state.store.name) + '-map.png'); flash('Map picture saved'); }
+  catch (e) { flash('Could not save the picture'); }
+}
+async function importText(text, { to = 'shop', sample = false } = {}) {
+  let d;
+  try { d = JSON.parse(text); } catch (e) { flash("That file isn't a map file"); return false; }
+  if (!d || !Array.isArray(d.codes) || typeof d.mapImage !== 'string' || !/^data:image\/(png|jpeg|webp);base64,/.test(d.mapImage)) { flash("That file isn't a map file from this app"); return false; }
+  try {
+    const img = await loadImage(d.mapImage);
+    const c = canvasOf(img.naturalWidth, img.naturalHeight); c.getContext('2d').drawImage(img, 0, 0);
+    if (!d.map || !d.map.clean) { try { cleanButtons(c); } catch (e) { /* cosmetic */ } }
+    closeStore();
+    setMap({ src: c, w: c.width, h: c.height, asset: null, clean: 1, built: +(d.map && d.map.built) || +d.saved || Date.now() });
+    state.marks = deserialize(d); state.store = { id: null, name: String(d.name || (sample ? 'Sample store' : '')), thumb: '', sample }; state.undo = []; state.build = null;
+    upgradeBlocks();
+    state.saving = { busy: false, again: false, last: 0, err: '' };
+    $('#empty').style.display = 'none';
+    await saveStore();
+    state.view.auto = true;
+    if (to === 'maps') { state.editing = false; setTab('maps'); flash(`Added ${state.store.name || 'the map'}`); }
+    else { state.editing = false; setTab('shop'); fit(); }
+    return true;
+  } catch (e) { flash('Could not read that map file'); return false; }
+}
+async function importFile(file, opts) { try { return await importText(await file.text(), opts); } catch (e) { flash('Could not read that file'); return false; } }
+function importBtn(text, opts = {}, cls = 'btn alt') {
+  return el('label', { cls: cls + ' file' }, text, el('input', { type: 'file', accept: '.json,.txt,application/json,text/plain', 'aria-label': text, on: { change: e => { const f = e.target.files[0]; e.target.value = ''; if (f) importFile(f, opts); } } }));
+}
+async function openSample(to = 'shop') {
+  const have = (storeList || []).find(s => s.sample);
+  if (have) return openStore(have.id, { tab: to === 'maps' ? 'maps' : 'shop' });
+  try {
+    flash('Loading the sample store');
+    const r = await fetch('sample/sample-store.json');
+    if (!r.ok) throw new Error('missing');
+    return importText(await r.text(), { to, sample: true });
+  } catch (e) { flash('Could not load the sample store'); return false; }
+}
+
+// ---------- the Shop and Maps pages ----------
+const fmtDate = t => t ? new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric', year: new Date(t).getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }) : '';
+function storeCard(s, actions) {
+  return el('div', { cls: 'storecard' + (s.id === state.store.id ? ' current' : '') },
+    el('button', { cls: 'pick', 'aria-label': `Shop at ${s.name}`, on: { click: () => openStore(s.id, { tab: 'shop' }) } },
+      s.thumb ? el('img', { cls: 'thumb', src: s.thumb, alt: '' }) : el('div', { cls: 'thumb' }),
+      el('b', { text: s.name }), el('span', { cls: 'meta', text: `${s.sample ? 'Sample, made-up store' : 'Map made ' + fmtDate(s.built)} · ${s.codes} aisles` })),
+    actions ? el('div', { cls: 'row' }, ...actions) : null);
+}
+function pageShop() {
+  const out = [el('div', { cls: 'card hero' }, el('h1', { text: 'Start a shop' }),
+    el('p', { text: "Pick the store you're shopping at, add screenshots of the order, and follow the shortest walk through the aisles." }))];
+  if (storageNote) out.push(el('div', { cls: 'card warn' }, el('p', { text: storageNote })));
+  if (storeList === null) { out.push(el('p', { text: 'Loading your maps' })); return out; }
+  const real = storeList.filter(s => !s.sample);
+  if (storeList.length) {
+    out.push(el('h2', { text: 'Which store?' }), el('div', { cls: 'stores' }, ...storeList.map(s => storeCard(s))));
+    out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Make a map for another store', on: { click: newMap } }), importBtn('Open a map file')));
+  }
+  if (!real.length) {
+    out.push(el('div', { cls: 'card' }, el('h2', { text: storeList.length ? 'Your own store' : 'No store maps yet' }),
+      el('p', { text: "You make a map of each store once: screenshots of the store map in the Walmart app, then a few taps to mark doors and shelves. About 10 minutes. If another driver already made one, open the map file they sent you." }),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'Make a map', on: { click: newMap } }), importBtn('Open a map file'),
+        storeList.some(s => s.sample) ? null : el('button', { cls: 'btn alt', text: 'Try the sample store', on: { click: () => openSample('shop') } })),
+      el('button', { cls: 'linkbtn', text: 'How it works', on: { click: () => openHelp('start') } })));
+  }
+  return out;
+}
+function pageMaps() {
+  const out = [el('h1', { text: 'Store maps' }),
+    el('p', { text: 'Maps live on this phone. Share a map file to back one up or to give it to another driver.' }),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'New map', on: { click: newMap } }), importBtn('Open a map file', { to: 'maps' }))];
+  if (storageNote) out.push(el('div', { cls: 'card warn' }, el('p', { text: storageNote })));
+  if (state.map && !state.store.id) out.push(el('div', { cls: 'card' }, el('b', { text: 'A map in progress' }), el('p', { text: state.build && state.build.running ? 'Still building.' : 'Not saved yet.' }),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Continue', on: { click: () => go(state.step || 'map') } }))));
+  if (state.shots.length && !state.map) out.push(el('div', { cls: 'card' }, el('b', { text: `${state.shots.length} screenshots added, map not built yet` }),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Continue', on: { click: () => go('map') } }))));
+  if (storeList === null) out.push(el('p', { text: 'Loading' }));
+  else if (!storeList.length) out.push(el('p', { text: 'No maps yet.' }));
+  else out.push(el('div', { cls: 'stores' }, ...storeList.map(s => storeCard(s, [
+    el('button', { cls: 'btn small', text: 'Shop here', on: { click: () => openStore(s.id, { tab: 'shop' }) } }),
+    el('button', { cls: 'btn alt small', text: 'Edit', on: { click: () => openStore(s.id, { tab: 'maps', step: 'codes' }) } }),
+    el('button', { cls: 'btn alt small', text: 'Share', on: { click: () => shareMap(s.id) } }),
+    el('button', { cls: 'btn danger small', text: 'Delete', 'aria-label': `Delete ${s.name}`, on: { click: () => deleteStore(s.id, s.name) } })]))));
+  if (storeList && !storeList.some(s => s.sample)) out.push(el('button', { cls: 'linkbtn', text: 'Add the made-up sample store to try things out', on: { click: () => openSample('maps') } }));
+  const usage = el('p', { cls: 'fine' }); out.push(usage);
+  if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then(e => { if (e && e.usage) usage.textContent = `This app is using about ${Math.max(1, Math.round(e.usage / 1e6))} MB on this phone.`; }).catch(() => {});
+  return out;
+}
+// ---------- messages ----------
+let flashTimer = 0;
+function flash(msg) {
+  const h = $('#hint');
+  if (state.mode !== 'pan') { renderHint(); }
+  const t = el('div', { cls: 'hint on', text: msg, role: 'status', style: 'top:auto;bottom:10px;right:10px' });
+  viewer.append(t); clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => t.remove(), 2600);
+  setTimeout(() => t.remove(), 2700);
+}
+
+// ---------- help ----------
+function openHelp(section) { setTab('help'); const t = document.getElementById('help-' + section); if (t) setTimeout(() => t.scrollIntoView({ block: 'start' }), 30); }
+let helpSeen = null;
+function helpVideo(name, label) {
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const v = el('video', { src: `help/${name}.mp4`, muted: true, loop: true, playsinline: true, preload: still ? 'metadata' : 'none', 'aria-label': label, controls: still ? true : undefined, width: 360, height: 702 });
+  v.muted = true;
+  if (!still && 'IntersectionObserver' in window) helpSeen.observe(v);
+  return v;
+}
+function pageHelp() {
+  if (helpSeen) helpSeen.disconnect();
+  if ('IntersectionObserver' in window) helpSeen = new IntersectionObserver(es => es.forEach(e => {
+    const v = e.target;
+    if (e.isIntersecting) { if (v.preload === 'none') v.preload = 'auto'; v.play().catch(() => {}); } else v.pause();
+  }), { threshold: 0.4 });
+  const sec = (id, title, ...kids) => el('section', { id: 'help-' + id }, el('h2', { text: title }), ...kids);
+  const p = (...k) => el('p', {}, ...k), b = t => el('b', { text: t });
+  const li = (...k) => el('li', {}, ...k);
+  const fig = (src, alt, cap) => el('figure', {}, el('img', { cls: 'art', src, alt, loading: 'lazy' }), el('figcaption', { text: cap }));
+  const step = (n, title, text, clip, label) => el('div', { cls: 'step' },
+    el('div', {}, el('h3', {}, el('span', { cls: 'n', text: String(n) }), title), ...[].concat(text).map(t => p(t))),
+    clip ? helpVideo(clip, label) : null);
+  const parts = [['start', 'How it works'], ['install', 'Install'], ['mapshots', 'Map screenshots'], ['setup', 'Making a map'], ['order', 'Order screenshots'],
+    ['shop', 'Shopping'], ['share', 'Sharing maps'], ['fixes', 'Fixes'], ['privacy', 'Privacy and terms']];
+  const smooth = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  return [el('div', { cls: 'help' },
+    el('h1', { text: 'Help' }),
+    p("Shop Better plans the shortest walk through a Walmart store for a Spark order. You set up each store once; after that, every order is a few screenshots."),
+    el('nav', { cls: 'helpnav', 'aria-label': 'Help topics' }, ...parts.map(([id, t]) => el('button', { type: 'button', text: t, on: { click: () => document.getElementById('help-' + id).scrollIntoView({ block: 'start', behavior: smooth() }) } }))),
+
+    sec('start', 'How it works',
+      el('ol', {},
+        li(b('Make a map of the store, once. '), "Screenshot the store map in the Walmart app and let this app line the pictures up. Then mark the doors and which end of each shelf is section 1. Plan on 10 to 15 minutes. If another driver already made a map of your store, open the map file they send you instead."),
+        li(b('Screenshot the order. '), "In Spark's Shopping Preview, take screenshots that cover the whole item list."),
+        li(b('Follow the route. '), 'The app reads each aisle and section, puts the items on the map and puts the stops in the order with the least walking. Check items off as you grab them.')),
+      p('All of it happens on your phone. Screenshots are read on the phone and never uploaded, and maps stay on the phone until you share one.')),
+
+    sec('install', 'Put it on your home screen',
+      p('Added to the home screen, it opens like an app and keeps working with no signal after the first visit.'),
+      el('ul', {},
+        li(b('iPhone: '), 'in Safari, tap Share, then Add to Home Screen.'),
+        li(b('Android: '), 'in Chrome, tap the three-dot menu, then Install app or Add to Home screen.')),
+      p("Maps are kept in your browser's storage, so clearing website data deletes them. Share each map to yourself now and then as a backup. On iPhone, the home screen app and Safari keep separate storage, so add it to the home screen before you make maps. Safari can also clear a site's data after a few weeks unused; the home screen app is not affected.")),
+
+    sec('mapshots', 'Taking the map screenshots',
+      fig('help/map-shots.svg', 'A store floor plan with a phone-sized window moving across it in rows. Each screenshot overlaps the one before by about a third.', 'Work across the store in rows. Each screenshot shares about a third with the one beside it.'),
+      el('ol', {},
+        li('Open the store map for your store in the Walmart app.'),
+        li(b('Zoom in '), 'until aisle labels like A12 and B3 are easy to read. Keep that zoom for every screenshot.'),
+        li(b('Start in a corner '), 'and work across in rows, like reading a page. Overlap each screenshot with the last one by about a third so they share some aisle labels.'),
+        li(b('Get the edges. '), 'Include a little white space past the outer walls all the way around, so the app can tell the whole floor is covered.')),
+      p('Most stores take 6 to 12 screenshots. Leftover zoom buttons and the blue item pin are painted out for you, and a zoomed-out overview shot is simply skipped.')),
+
+    sec('setup', 'Making a map, step by step',
+      p('On the Maps tab, tap New map. The steps run across the top and you can go back to any of them later.'),
+      step(1, 'Screenshots', 'Add your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on. If it says part of the store is missing, add a screenshot of that part and build again.'),
+      step(2, 'Aisle codes', ['Red dots were read from the map. Amber ones were only partly read: tap one and confirm it. Codes the reader missed are listed under To place; tap one, then tap where its label is on the map.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.'], 'clip-codes', 'Placing a missed aisle code on the map'),
+      step(3, 'Doors and self-checkout', 'Tap Mark doors, then tap every entrance you might park by. If you like, mark the pickup area where you get carts and drop off orders. Last, tap Draw a box and drag over each self-checkout area, so a route can end at the closest one.', 'clip-doors', 'Marking doors, the pickup area and a self-checkout'),
+      step(4, 'Where section 1 starts', ["Shelves side by side that run the same way form a group, and one answer covers the group. Tap Show, then pick the end where section 1 is. Skip any group you never shop.", "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. The section tags on the shelves work too, next time you're in the store."], 'clip-sections', 'Answering where section 1 starts for each shelf group'),
+      step(5, 'Display zones', 'Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint roughly where that kind usually sits. This step is optional, but it keeps those items off the Unplaced list.', 'clip-displays', 'Painting a display zone'),
+      step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
+
+    sec('order', 'Taking the order screenshots',
+      fig('help/order-shots.svg', 'Left: one long scrolling screenshot of the whole item list. Right: three screenshots, each sharing a strip of the list with the one before.', 'One long screenshot on Android, or overlapping screenshots on iPhone.'),
+      p("Open the order's Shopping Preview in Spark, the list that shows each item's aisle and section. Cover the whole list from the first item to the last."),
+      p(b('Android: '), 'take a screenshot, then tap Capture more (Pixel) or the scroll capture button (Samsung) and keep going until the list ends. One long screenshot is the fastest to read.'),
+      p(b('iPhone: '), 'take a screenshot, scroll down about two-thirds of a screen, and take the next, until you reach the end. The app finds the overlap and drops the repeats.'),
+      p("The A and B letters on batch orders are read too, and each stop shows its letter. The Perishable tag is how the app knows which items are cold. Anything the reader wasn't sure about is marked Check: open Items and fix it before you start.")),
+
+    sec('shop', 'Shopping the route',
+      step('', 'From order to route', 'On the Shop tab, pick the store, choose your order screenshots and tap Find the route. The map draws the walk and the list shows the stops in order.', 'clip-shop', 'Reading an order and following the route'),
+      el('ul', {},
+        li(b('Got it '), 'checks off the next stop. Tap any stop in the list to check it off out of order.'),
+        li(b('Not here? '), "If an item wasn't where the app put it, tap More, then Not here?, then tap where you found it. The app remembers that spot for this store and uses it next time."),
+        li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
+        li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
+        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at and End at pick a door, the pickup area or a self-checkout.')),
+      p("The summary shows how much shorter the route is than walking Spark's list in order.")),
+
+    sec('share', 'Sharing maps',
+      p('A map file holds the whole map: the picture, the aisle codes and your marks, including spots you saved with Not here?. Share it from the Maps tab to back it up or to send it to another driver who shops the same store. To use one, tap Open a map file on the Maps or Shop tab.'),
+      p('Stores get rearranged. When a map gets out of date, tap Edit on it and redo the step that changed, or make a new map.')),
+
+    sec('fixes', 'If something looks off',
+      el('ul', {},
+        li(b('An item is in the wrong aisle. '), 'Open Items and compare its aisle and section with your screenshot. If the reading was right and the store is different, use Not here? when you find it.'),
+        li(b("The map screenshots didn't line up. "), 'Retake them at one zoom with more overlap, so each pair shares a few aisle labels.'),
+        li(b('An aisle is missing from the map. '), 'Edit the map, go to Aisle codes, and use Add a code that is not listed.'),
+        li(b("A route won't start where you parked. "), 'Mark that entrance in the Doors step.'))),
+
+    sec('privacy', 'Privacy, terms and credits',
+      p(b('Privacy. '), 'No accounts, no ads, no tracking. Screenshots are read on your phone and never sent anywhere. Maps and orders stay in this browser until you share or delete them; Settings, Delete everything removes it all. The site is hosted on GitHub Pages, which keeps standard server logs of visits.'),
+      p(b('Not affiliated. '), 'This is an independent tool made by a driver. It is not made, endorsed or supported by Walmart Inc. or the Spark Driver™ platform. Walmart and Spark Driver are trademarks of their owners.'),
+      p(b('No warranty. '), 'Routes and aisle locations are suggestions and can be wrong; follow the store and the Spark app when they disagree. Use it while you shop, never while driving. It is provided as is, without warranty of any kind.'),
+      p(b('Credits. '), 'Text reading uses Tesseract.js and the Tesseract English models, under the Apache License 2.0. ',
+        el('a', { href: 'https://github.com/Shuper123/shopping-for-strangers-but-better', target: '_blank', rel: 'noopener', text: 'Source code and license notices' }), '.'),
+      el('p', { cls: 'fine', text: `Version ${APP_VERSION}` })))];
+}
+
+// ---------- settings ----------
+function openSettings() {
+  const sh = $('#sheet'), body = $('#sheetBody');
+  const sw = (key, label, small, after) => el('label', { cls: 'switch' }, el('span', {}, label, small ? el('small', { text: small }) : null),
+    el('input', { type: 'checkbox', role: 'switch', checked: settings[key] ? true : undefined, on: { change: e => { settings[key] = e.target.checked; saveSettings(); if (after) after(); } } }));
+  const theme = el('div', { cls: 'chips' }, ...[['auto', 'Match phone'], ['light', 'Light'], ['dark', 'Dark']].map(([k, t]) => el('button', { cls: 'chip', 'aria-pressed': String(settings.theme === k), text: t, on: { click: () => { settings.theme = k; saveSettings(); applyTheme(); openSettings(); draw(); } } })));
+  body.replaceChildren(
+    el('div', { cls: 'row', style: 'justify-content:space-between' }, el('h2', { text: 'Settings' }), el('button', { cls: 'btn alt small', text: 'Close', on: { click: closeSettings } })),
+    el('section', {}, el('h3', { text: 'Routes' }),
+      sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
+      sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake)),
+    el('section', {}, el('h3', { text: 'Look' }), theme),
+    el('section', {}, el('h3', { text: 'Your data' }),
+      el('p', { cls: 'note', text: 'Maps, orders and settings are saved only on this phone. Screenshots are read on the phone and never uploaded. Share a map file to back up a map.' }),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn danger small', text: 'Delete everything', on: { click: () => { closeSettings(); askDialog('Delete every map and order?', 'This clears the app from this phone. Maps you shared as files are not affected.', 'Delete everything', wipeAll, 'Keep them'); } } }))),
+    el('section', {}, el('h3', { text: 'About' }),
+      el('p', { cls: 'note', text: `Shopping for Strangers, but Better. Version ${APP_VERSION}. An independent tool for people who shop orders for others. Not made by, affiliated with or endorsed by Walmart or the Spark Driver™ program.` }),
+      el('button', { cls: 'linkbtn', text: 'Privacy, terms and credits', on: { click: () => { closeSettings(); openHelp('privacy'); } } })));
+  sh.classList.add('on');
+  const c = body.querySelector('button'); if (c) c.focus();
+}
+function closeSettings() { $('#sheet').classList.remove('on'); }
+$('#settingsBtn').addEventListener('click', openSettings);
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSettings(); });
+addEventListener('keydown', e => { if (e.key === 'Escape') { closeSettings(); $('#dialog').classList.remove('on'); } });
+async function wipeAll() {
+  try {
+    for (const n of ['stores', 'blobs', 'kv']) for (const [k] of await DB.all(n)) await DB.del(n, k);
+    for (const k of Object.keys(localStorage)) if (k.startsWith('sfs-')) localStorage.removeItem(k);
+  } catch (e) { flash('Could not clear everything'); }
+  closeStore(); storeList = []; setTab('shop'); flash('Cleared');
+}
+
+// ---------- keep the screen on while shopping ----------
+let wake = null;
+async function keepAwake() {
+  const want = settings.awake && state.tab === 'shop' && !!state.map && !!(state.order && state.order.result) && document.visibilityState === 'visible';
+  try {
+    if (want && !wake && navigator.wakeLock) { wake = await navigator.wakeLock.request('screen'); wake.addEventListener('release', () => { wake = null; }); }
+    else if (!want && wake) { const w = wake; wake = null; await w.release(); }
+  } catch (e) { wake = null; }
+}
+document.addEventListener('visibilitychange', keepAwake);
+
+// ---------- start ----------
+const APP_VERSION = '1.0.0';
+loadSettings();
+state.order = blankOrder();
+{
+  const t = location.hash.slice(1).split('-')[0];
+  state.tab = ['shop', 'maps', 'help'].includes(t) ? t : 'shop';
+}
+renderAll();
+(async () => {
+  await listStores();
+  const last = recentIds()[0];
+  if (state.tab === 'shop' && last && storeList && storeList.some(s => s.id === last) && !state.map) await openStore(last, { tab: 'shop' });
+  if (location.hash.startsWith('#help-')) openHelp(location.hash.slice(6));
+})();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
+window.__sfs = { walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+}

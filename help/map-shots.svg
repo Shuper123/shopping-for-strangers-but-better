@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" role="img" aria-labelledby="t d">
+<title id="t">Taking the map screenshots</title>
+<desc id="d">A store floor plan with a phone-sized window moving across it in rows. Each new screenshot overlaps the one before by about a third.</desc>
+<style>
+  .floor{fill:#fafafa;stroke:#9aa3a9;stroke-width:6}
+  .shelf{fill:#d9dde0}
+  .lab{font:700 12px system-ui,sans-serif;fill:#3a4146}
+  .dept{font:600 16px system-ui,sans-serif;fill:#8a9399}
+  .shot{fill:rgba(232,69,30,.10);stroke:#e8451e;stroke-width:2.5;stroke-dasharray:6 4;opacity:0}
+  .cam{fill:none;stroke:#101316;stroke-width:4;rx:12}
+  .num{font:800 14px system-ui,sans-serif;fill:#fff}
+  .tag{fill:#e8451e}
+  .s1{animation:show 12s infinite 0s}.s2{animation:show 12s infinite 1.5s}.s3{animation:show 12s infinite 3s}
+  .s4{animation:show 12s infinite 4.5s}.s5{animation:show 12s infinite 6s}.s6{animation:show 12s infinite 7.5s}
+  @keyframes show{0%{opacity:0}4%{opacity:1}88%{opacity:1}96%{opacity:0}100%{opacity:0}}
+  .mover{animation:move 12s infinite steps(1,end)}
+  @keyframes move{
+    0%{transform:translate(40px,35px)}12.5%{transform:translate(200px,35px)}25%{transform:translate(360px,35px)}
+    37.5%{transform:translate(360px,185px)}50%{transform:translate(200px,185px)}62.5%{transform:translate(40px,185px)}
+    75%,100%{transform:translate(40px,185px)}}
+  @media (prefers-reduced-motion:reduce){.shot{animation:none;opacity:1}.mover{animation:none;display:none}}
+</style>
+<rect width="640" height="400" fill="#ffffff"/>
+<rect class="floor" x="50" y="50" width="540" height="320" rx="4"/>
+<g>
+  <rect class="shelf" x="80" y="80" width="230" height="10"/><text class="lab" x="84" y="88">D1</text>
+  <g id="arow"><rect class="shelf" x="80" y="120" width="170" height="11"/></g>
+  <use href="#arow" y="38"/><use href="#arow" y="76"/><use href="#arow" y="114"/><use href="#arow" y="152"/><use href="#arow" y="190"/>
+  <text class="lab" x="228" y="129">A11</text><text class="lab" x="228" y="167">A9</text><text class="lab" x="228" y="205">A7</text>
+  <text class="lab" x="228" y="243">A5</text><text class="lab" x="228" y="281">A3</text><text class="lab" x="228" y="319">A1</text>
+  <g id="bcol"><rect class="shelf" x="290" y="120" width="13" height="170"/></g>
+  <use href="#bcol" x="34"/><use href="#bcol" x="68"/><use href="#bcol" x="102"/><use href="#bcol" x="136"/>
+  <text class="lab" x="289" y="300">B1</text><text class="lab" x="323" y="300">B3</text><text class="lab" x="357" y="300">B5</text><text class="lab" x="391" y="300">B7</text><text class="lab" x="425" y="300">B9</text>
+  <g id="ccol"><rect class="shelf" x="485" y="110" width="12" height="130"/></g>
+  <use href="#ccol" x="28"/><use href="#ccol" x="56"/>
+  <text class="lab" x="484" y="252">C1</text><text class="lab" x="512" y="252">C3</text><text class="lab" x="540" y="252">C5</text>
+  <rect class="shelf" x="330" y="320" width="10" height="34"/><rect class="shelf" x="352" y="320" width="10" height="34"/><rect class="shelf" x="374" y="320" width="10" height="34"/>
+  <text class="dept" x="120" y="110">Grocery</text><text class="dept" x="330" y="110">Household</text><text class="dept" x="345" y="368">Checkout</text>
+</g>
+<g>
+  <rect class="shot s1" x="40" y="35" width="240" height="200" rx="10"/>
+  <rect class="shot s2" x="200" y="35" width="240" height="200" rx="10"/>
+  <rect class="shot s3" x="360" y="35" width="240" height="200" rx="10"/>
+  <rect class="shot s4" x="360" y="185" width="240" height="200" rx="10"/>
+  <rect class="shot s5" x="200" y="185" width="240" height="200" rx="10"/>
+  <rect class="shot s6" x="40" y="185" width="240" height="200" rx="10"/>
+</g>
+<g class="mover"><rect class="cam" x="0" y="0" width="240" height="200" rx="12"/>
+  <rect class="tag" x="8" y="8" width="26" height="22" rx="11"/><text class="num" x="21" y="24" text-anchor="middle">&#x2713;</text></g>
+</svg>

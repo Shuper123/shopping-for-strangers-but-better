@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Shopping for Strangers, but Better</title>
+<meta name="description" content="Builds a map of your store from screenshots and turns a shopping order into the shortest walk through the aisles. Everything stays on your phone.">
+<meta name="theme-color" content="#14181b">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="tab-shop">
+
+<header class="top">
+  <a class="brand" href="#shop" aria-label="Shopping for Strangers, but Better: home">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--accent)"/><path d="M7 9h3l2.6 11.2h10.2L25 12.5H11.4" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="13.5" cy="24.5" r="1.8" fill="#fff"/><circle cx="21.5" cy="24.5" r="1.8" fill="#fff"/></svg>
+    <span class="name">Shopping for Strangers<small>but better</small></span>
+  </a>
+  <span class="store" id="storeName"></span>
+  <span class="save" id="saveState"></span>
+  <nav class="tabs" id="tabs" aria-label="Sections">
+    <button data-tab="shop"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2.5l2.2 10.5h9.6L19.5 7H7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9.5" cy="19" r="1.6" fill="currentColor"/><circle cx="16.5" cy="19" r="1.6" fill="currentColor"/></svg><span>Shop</span></button>
+    <button data-tab="maps"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5 9 4l6 2.5L21 4v13.5L15 20l-6-2.5L3 20z M9 4v13.5 M15 6.5V20" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Maps</span></button>
+    <button data-tab="help"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.4 9.3a2.7 2.7 0 0 1 5.2 1c0 1.9-2.6 2.3-2.6 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="17.4" r="1.2" fill="currentColor"/></svg><span>Help</span></button>
+  </nav>
+  <button class="iconbtn" id="settingsBtn" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Zm8.2 4.7.1-1.3-.1-1.3 2-1.6-2-3.4-2.4 1a8 8 0 0 0-2.2-1.3L15.2 3h-4l-.4 2.4a8 8 0 0 0-2.2 1.3l-2.4-1-2 3.4 2 1.6-.1 1.3.1 1.3-2 1.6 2 3.4 2.4-1a8 8 0 0 0 2.2 1.3l.4 2.4h4l.4-2.4a8 8 0 0 0 2.2-1.3l2.4 1 2-3.4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></button>
+</header>
+
+<main id="main">
+  <section class="page" id="page" aria-live="polite"></section>
+  <div class="editbar" id="editbar">
+    <button class="btn alt small" id="backToMaps">&larr; Maps</button>
+    <nav class="steps" id="steps" aria-label="Map setup steps">
+      <button data-step="map"><span class="n">1</span>Screenshots</button>
+      <button data-step="codes"><span class="n">2</span>Codes</button>
+      <button data-step="doors"><span class="n">3</span>Doors</button>
+      <button data-step="sections"><span class="n">4</span>Sections</button>
+      <button data-step="displays"><span class="n">5</span>Displays</button>
+      <button data-step="save"><span class="n">6</span>Finish</button>
+    </nav>
+  </div>
+  <div class="work" id="work">
+    <section class="viewer" id="viewer" aria-label="Store map">
+      <canvas id="cv"></canvas>
+      <div class="empty" id="empty"><div><b>Your store map shows up here</b>Add your zoomed-in map screenshots and the app reads the aisle labels, lines the shots up and stitches one map.</div></div>
+      <div class="vtools">
+        <button id="zIn" aria-label="Zoom in">+</button>
+        <button id="zOut" aria-label="Zoom out">&minus;</button>
+        <button id="zFit" aria-label="Fit map" style="font-size:13px">Fit</button>
+        <button id="undoBtn" aria-label="Undo" style="font-size:13px">Undo</button>
+      </div>
+      <div class="hint" id="hint"></div>
+    </section>
+    <aside class="panel" id="panel" aria-live="polite"></aside>
+  </div>
+  <div class="nextbar" id="nextbar"></div>
+</main>
+
+<div class="dialog" id="dialog" role="dialog" aria-modal="true"><div class="card" id="dialogBody"></div></div>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="Settings"><div class="sheetbody" id="sheetBody"></div></div>
+
+<script src="app.js"></script>
+</body>
+</html>

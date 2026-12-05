@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 384" role="img" aria-labelledby="t d">
+<title id="t">Taking the order screenshots</title>
+<desc id="d">Left: one long scrolling screenshot of the whole item list. Right: three screenshots, each sharing a strip of the list with the one before.</desc>
+<style>
+  .ph{fill:#fff;stroke:#101316;stroke-width:3}
+  .row{fill:#f3f5f7}
+  .pic{fill:#c9d0d5}
+  .ln{fill:#101316}.ln2{fill:#8a9399}
+  .h{font:800 24px system-ui,sans-serif;fill:#101316}
+  .s{font:500 17px system-ui,sans-serif;fill:#4d565d}
+  .ov{fill:rgba(232,69,30,.16)}
+  .edge{fill:none;stroke:#e8451e;stroke-width:2.5;stroke-dasharray:6 4}
+  .scroll{animation:sc 6s ease-in-out infinite}
+  @keyframes sc{0%,15%{transform:translateY(0)}45%,60%{transform:translateY(-200px)}90%,100%{transform:translateY(0)}}
+  @media (prefers-reduced-motion:reduce){.scroll{animation:none}}
+</style>
+<rect width="660" height="384" fill="#fff"/>
+<defs>
+  <g id="item">
+    <rect class="row" x="0" y="0" width="120" height="44" rx="4"/>
+    <rect class="pic" x="6" y="6" width="26" height="32" rx="4"/>
+    <rect class="ln" x="38" y="8" width="70" height="6" rx="2"/>
+    <rect class="ln2" x="38" y="19" width="56" height="5" rx="2"/>
+    <rect class="ln" x="38" y="30" width="30" height="5" rx="2"/>
+  </g>
+  <clipPath id="screen"><rect x="62" y="72" width="132" height="284" rx="10"/></clipPath>
+</defs>
+<text class="h" x="40" y="28">Android</text>
+<text class="s" x="40" y="52">One long screenshot</text>
+<rect class="ph" x="56" y="66" width="144" height="296" rx="16"/>
+<g clip-path="url(#screen)"><g transform="translate(0 12)"><g class="scroll">
+  <use href="#item" x="68" y="66"/><use href="#item" x="68" y="114"/><use href="#item" x="68" y="162"/><use href="#item" x="68" y="210"/>
+  <use href="#item" x="68" y="258"/><use href="#item" x="68" y="306"/><use href="#item" x="68" y="354"/><use href="#item" x="68" y="402"/><use href="#item" x="68" y="450"/><use href="#item" x="68" y="498"/><use href="#item" x="68" y="546"/>
+</g></g></g>
+
+<text class="h" x="300" y="28">iPhone</text>
+<text class="s" x="300" y="52">Overlapping screenshots</text>
+<g>
+  <rect class="ph" x="300" y="60" width="96" height="150" rx="12"/>
+  <rect class="ph" x="420" y="140" width="96" height="150" rx="12"/>
+  <rect class="ph" x="540" y="220" width="96" height="150" rx="12"/>
+</g>
+<g transform="translate(306 68) scale(.7)"><use href="#item" y="0"/><use href="#item" y="48"/><use href="#item" y="96"/><use href="#item" y="144"/></g>
+<g transform="translate(426 148) scale(.7)"><use href="#item" y="0"/><use href="#item" y="48"/><use href="#item" y="96"/><use href="#item" y="144"/></g>
+<g transform="translate(546 228) scale(.7)"><use href="#item" y="0"/><use href="#item" y="48"/><use href="#item" y="96"/><use href="#item" y="144"/></g>
+<rect class="ov" x="303" y="168" width="90" height="36" rx="4"/><rect class="edge" x="303" y="168" width="90" height="36" rx="4"/>
+<rect class="ov" x="423" y="146" width="90" height="36" rx="4"/><rect class="edge" x="423" y="146" width="90" height="36" rx="4"/>
+<rect class="ov" x="423" y="248" width="90" height="36" rx="4"/><rect class="edge" x="423" y="248" width="90" height="36" rx="4"/>
+<rect class="ov" x="543" y="226" width="90" height="36" rx="4"/><rect class="edge" x="543" y="226" width="90" height="36" rx="4"/>
+<path d="M396 186 C408 186 410 164 422 164" fill="none" stroke="#e8451e" stroke-width="2"/>
+<path d="M516 266 C528 266 530 244 542 244" fill="none" stroke="#e8451e" stroke-width="2"/>
+</svg>
