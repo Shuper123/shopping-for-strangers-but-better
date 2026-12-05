@@ -6,6 +6,7 @@ const I_MISREAD = /^1(\d{1,2})$/;           // capital I read as 1, e.g. I31 -> 
 const WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 const ZONES = [['GR', 'Grocery', '#1f6feb'], ['MD', 'Middle', '#d29922'], ['GM', 'General merch', '#8957e5'], ['BK', 'Back', '#1a7f64'], ['FT', 'Front', '#e8251a']];
 const EXTRA_COLORS = ['#bf3989', '#0a7ea4', '#6e7781', '#9a6700'];
+const BLOCKS_V = 3;   // shelf grouping version; 3: end caps find their shelf across the whole cap, a shelf two labels reach for goes to the nearer one
 const STATUS = { r: 'read', i: 'read, I fixed', s: 'found on a second look', p: 'partly read', u: 'placed by you' };
 
 const blankOrder = () => ({ items: [], result: null, start: 'auto', end: 'auto', cold: settings.coldLast, pins: {}, done: {}, open: null, note: '', busy: '', reading: null, loaded: false });
@@ -29,7 +30,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: 2, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {} };
+  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {} };
 }
 
 // ---------- small helpers ----------
@@ -779,33 +780,50 @@ function measureShelves(codes, fixes = {}) {
     }
     return false;
   };
-  const out = {};
+  const out = {}, claims = [];
   for (const r of list) {
     const box = own[r.c];
     if (fixes[r.c]) { out[r.c] = { r: fixes[r.c], o: shape(fixes[r.c]) }; continue; }     // a shelf you drew by hand
     if (!box) { out[r.c] = { r: [r.x - 12, r.y - 8, r.x + 12, r.y + 8], o: 'x' }; continue; }
     const o = shape(box), bw = box[2] - box[0], bh = box[3] - box[1];
-    if (o !== 'x' && Math.max(bw, bh) >= 0.6 * med) { out[r.c] = { r: box, o }; continue; }
-    // a small box at the end of a row: take the direction of the long shelf right beside it
-    const reach = Math.round(Math.max(bw, bh) * 1.5) + 12, cx = (box[0] + box[2]) >> 1, cy = (box[1] + box[3]) >> 1;
-    let found = null;
+    out[r.c] = { r: box, o };
+    if (o !== 'x' && Math.max(bw, bh) >= 0.6 * med) continue;
+    // A small box at the end of a row (an end cap with the label on it) belongs to the long shelf it touches.
+    // Look across the whole box, not one line through its middle: shelves are drawn with thin white seams.
+    const reach = Math.round(Math.max(bw, bh) * 1.5) + 12;
+    let best = null;
     for (const dir of ['right', 'left', 'down', 'up']) {
-      for (let k = 1; k < reach; k++) {
-        const [X, Y] = dir === 'right' ? [box[2] + k, cy] : dir === 'left' ? [box[0] - 1 - k, cy] : dir === 'down' ? [cx, box[3] + k] : [cx, box[1] - 1 - k];
-        if (X < 0 || Y < 0 || X >= W || Y >= H) break;
-        if (!shelf(Y * W + X)) continue;
-        const n = fill(Y * W + X);
-        if (n && !ownedByOther(r.c, n)) {
-          const nw = n[2] - n[0], nh = n[3] - n[1], along = dir === 'right' || dir === 'left';
-          const u = [Math.min(box[0], n[0]), Math.min(box[1], n[1]), Math.max(box[2], n[2]), Math.max(box[3], n[3])];
-          if (along && nw >= 2 * nh && Math.min(box[3], n[3]) - Math.max(box[1], n[1]) >= 0.5 * bh && (!found || nw > found.len)) found = { o: 'h', r: u, len: nw };
-          if (!along && nh >= 2 * nw && Math.min(box[2], n[2]) - Math.max(box[0], n[0]) >= 0.5 * bw && (!found || nh > found.len)) found = { o: 'v', r: u, len: nh };
+      const along = dir === 'right' || dir === 'left';
+      for (const f of [0.2, 0.35, 0.5, 0.65, 0.8]) {
+        const cx = Math.round(box[0] + bw * f), cy = Math.round(box[1] + bh * f);
+        for (let k = 0; k < reach; k++) {
+          const [X, Y] = dir === 'right' ? [box[2] - 1 + k, cy] : dir === 'left' ? [box[0] - k, cy] : dir === 'down' ? [cx, box[3] - 1 + k] : [cx, box[1] - k];
+          if (X < 0 || Y < 0 || X >= W || Y >= H) break;
+          const i = Y * W + X;
+          if (!shelf(i)) continue;
+          const n = fill(i);
+          if (!n || (n[0] === box[0] && n[1] === box[1] && n[2] === box[2] && n[3] === box[3])) continue;   // still on the box itself
+          if (ownedByOther(r.c, n)) break;
+          const nw = n[2] - n[0], nh = n[3] - n[1];
+          const gap = dir === 'right' ? n[0] - box[2] : dir === 'left' ? box[0] - n[2] : dir === 'down' ? n[1] - box[3] : box[1] - n[3];
+          const thick = along ? nh : nw, len = along ? nw : nh;
+          const side = along ? Math.min(box[3], n[3]) - Math.max(box[1], n[1]) : Math.min(box[2], n[2]) - Math.max(box[0], n[0]);
+          // long, running away from the box and lined up with it
+          if (len >= 2 * thick && side >= 0.5 * (along ? bh : bw)) {
+            const u = [Math.min(box[0], n[0]), Math.min(box[1], n[1]), Math.max(box[2], n[2]), Math.max(box[3], n[3])];
+            const c = { o: along ? 'h' : 'v', r: u, len, gap: Math.max(0, gap), key: n.join(',') };
+            if (!best || c.gap < best.gap - 2 || (Math.abs(c.gap - best.gap) <= 2 && c.len > best.len)) best = c;
+          }
+          break;
         }
-        break;
       }
     }
-    out[r.c] = found ? { r: found.r, o: found.o } : { r: box, o };
+    if (best) claims.push({ c: r.c, ...best });
   }
+  // two labels reaching for the same shelf: it goes to the one right at its end
+  claims.sort((a, b) => a.gap - b.gap || b.len - a.len);
+  const taken = new Set();
+  for (const cl of claims) { if (taken.has(cl.key)) continue; taken.add(cl.key); out[cl.c] = { r: cl.r, o: cl.o }; }
   out._med = med;
   return out;
 }
@@ -864,8 +882,8 @@ const blockSig = codes => codes.filter(r => !isNaN(num(r.c))).map(r => `${r.c}:$
 const fitsEnd = (axis, st) => axis === 'x' || (axis === 'h' ? st === 'left' || st === 'right' : st === 'top' || st === 'bottom');
 // group again (after reopening an older save, placing codes or turning a run), keeping each answer that still fits
 function upgradeBlocks() {          // saves from before shelves were measured get grouped again once
-  if (state.marks.blocksV === 2 || !state.marks.codes.length) return null;
-  try { const r = regroup(); state.regrouped = r; return r; } catch (e) { return null; }
+  if (state.marks.blocksV === BLOCKS_V || !state.marks.codes.length) return null;
+  try { const r = regroup(); if (r.had) state.regrouped = r; return r; } catch (e) { return null; }
 }
 function regroup() {
   const m = state.marks, was = new Map();
@@ -878,7 +896,7 @@ function regroup() {
     const best = Object.entries(votes).sort((a, b2) => b2[1] - a[1])[0];
     if (best) { b.start = best[0]; if (b.axis === 'h' || b.axis === 'v') kept++; }
   }
-  m.blocks = blocks; m.blocksV = 2; m.blocksSig = blockSig(m.codes);
+  m.blocks = blocks; m.blocksV = BLOCKS_V; m.blocksSig = blockSig(m.codes);
   return { kept, had: was.size > 0 };
 }
 async function buildMap() {
@@ -1002,7 +1020,7 @@ async function buildMap() {
     state.marks = blankMarks();
     state.marks.codes = rows.map(r => ({ c: r.c, x: Math.round(r.x * 10) / 10, y: Math.round(r.y * 10) / 10, st: r.st }));
     state.marks.review = [...new Set(review)].filter(c => !have.has(c)).sort((a, b) => pre(a).localeCompare(pre(b)) || num(a) - num(b));
-    state.marks.turn = {}; state.marks.blocks = detectBlocks(state.marks.codes); state.marks.blocksV = 2; state.marks.blocksSig = blockSig(state.marks.codes);
+    state.marks.turn = {}; state.marks.blocks = detectBlocks(state.marks.codes); state.marks.blocksV = BLOCKS_V; state.marks.blocksSig = blockSig(state.marks.codes);
     state.undo = [];
     // a rebuild of the open store replaces it; a different store becomes a new one
     const prev = state.store, same = prev.id && (!found || !prev.name || found.toLowerCase() === prev.name.toLowerCase());
@@ -2431,7 +2449,7 @@ function showBlock(b) {
 }
 function panelSections() {
   const m = state.marks;
-  if (state.map && m.codes.length && (m.blocksV !== 2 || m.blocksSig !== blockSig(m.codes))) {   // codes placed or moved since grouping
+  if (state.map && m.codes.length && (m.blocksV !== BLOCKS_V || m.blocksSig !== blockSig(m.codes))) {   // codes placed or moved since grouping
     try { const r = regroup(); if (r.had) state.regrouped = state.regrouped || r; scheduleSave(); } catch (e) { /* keep the old groups */ }
   }
   const runs = sectionRuns(), small = m.blocks.filter(b => !(b.axis === 'h' || b.axis === 'v'));
@@ -2443,7 +2461,7 @@ function panelSections() {
   const out = [deckHead('Sections', `${answered} of ${runs.length} groups`, 'setup')];
   if (state.regrouped) {
     const r = state.regrouped, left = runs.filter(b => !b.start).length;
-    out.push(el('div', { cls: 'card tight' }, el('p', { text: `Shelves are now grouped by which way they run. ${r.kept} group${r.kept === 1 ? '' : 's'} kept your earlier answer; ${left} still need${left === 1 ? 's' : ''} one.` }),
+    out.push(el('div', { cls: 'card tight' }, el('p', { text: `Shelf outlines were measured again, more accurately. ${r.kept} group${r.kept === 1 ? '' : 's'} kept your earlier answer; ${left} still need${left === 1 ? 's' : ''} one.` }),
       el('button', { cls: 'btn alt small', text: 'Got it', on: { click: () => { state.regrouped = null; renderPanel(); } } })));
   }
   const ends = b => b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : [['top', 'Top end'], ['bottom', 'Bottom end']];
@@ -2607,7 +2625,7 @@ function deserialize(d) {
     pickup: pt2(d.pickup), fixes: Object.fromEntries(Object.entries(d.fixes || {}).map(([k, p]) => [String(k), pt2(p)]).filter(([, p]) => p)),
     blocks: (d.blocks || []).map(b => ({ id: String(b.id), prefix: String(b.prefix), codes: (b.codes || []).map(String), axis: ['h', 'v', 'x', 'row', 'col'].includes(b.axis) ? b.axis : 'x', start: ['left', 'right', 'top', 'bottom'].includes(b.start) ? b.start : null,
       ...(b.shelves && typeof b.shelves === 'object' ? { shelves: Object.fromEntries(Object.entries(b.shelves).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])) } : {}) })),
-    blocksV: d.blocksV === 2 ? 2 : 1, blocksSig: String(d.blocksSig || ''), turn: Object.fromEntries(Object.entries(d.turn || {}).filter(([, o]) => o === 'h' || o === 'v')),
+    blocksV: Number(d.blocksV) || 1, blocksSig: String(d.blocksSig || ''), turn: Object.fromEntries(Object.entries(d.turn || {}).filter(([, o]) => o === 'h' || o === 'v')),
     shelfFix: Object.fromEntries(Object.entries(d.shelfFix || {}).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])),
     zones: d.zones || { cell: 36, cells: {} }, lines: d.lines || {},
   });
@@ -3004,7 +3022,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 loadSettings();
 state.order = blankOrder();
 {
