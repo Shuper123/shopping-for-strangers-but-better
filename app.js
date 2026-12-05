@@ -30,7 +30,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [] };
+  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {} };
 }
 
 // ---------- small helpers ----------
@@ -97,7 +97,7 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, anyExit: false, awake: true, theme: 'auto' };
+const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, theme: 'auto' };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
 function applyTheme() { if (settings.theme === 'light' || settings.theme === 'dark') document.documentElement.dataset.theme = settings.theme; else document.documentElement.removeAttribute('data-theme'); }
@@ -2171,7 +2171,7 @@ function placeItems(items) {
   for (const b of m.blocks) for (const c of b.codes) { blockOf.set(c, b); if (b.shelves && b.shelves[c]) byCode.set(c, b.shelves[c]); }
   const pitch = shelfPitch(), secPx = sectionPx(), askMin = ASK_LEN * pitch;
   const maxSec = {}, maxDisp = {};
-  for (const it of items) { const p = pre(it.code), n = num(it.code); if (isNaN(n)) continue; const sh = p + (n % 2 ? n : n - 1); if (it.sec < 100) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); }
+  for (const it of items) { const p = pre(it.code), n = num(it.code); if (isNaN(n)) continue; const sh = p + (n % 2 ? n : n - 1); if (it.sec < 100 && !it.check) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); }
   const strips = Object.fromEntries(zoneStrips(pitch).map(z => [z.code, z]));
   const out = [];
   for (const it of items) {
@@ -2196,13 +2196,17 @@ function placeItems(items) {
           const probe = s => { let k = 0; for (let t = 6; t <= 40; t += 6) { const [x, y] = H ? [(r[0] + r[2]) / 2, s < 0 ? r[1] - t : r[3] + t] : [s < 0 ? r[0] - t : r[2] + t, (r[1] + r[3]) / 2]; const i = Math.floor(y / G.C) * G.gw + Math.floor(x / G.C); if (G.ok[i]) k++; } return k; };
           side = probe(1) >= probe(-1) ? 1 : -1;
         }
-        const len = H ? r[2] - r[0] : r[3] - r[1], cnt = Math.max(2, Math.round(len / sectionPx(b)), (maxSec[shelfCode] || 0) + 1), w = len / cnt;
+        // sections: counted, or estimated from the map, raised by what orders have shown; this order can stretch it too,
+        // unless its number is far past what the aisle should hold (then that item goes to the far end instead)
+        const len = H ? r[2] - r[0] : r[3] - r[1], known = secCountFor(shelfCode, b, len), om = maxSec[shelfCode] || 0;
+        const cnt = Math.max(known, om <= SEC_JUMP * known ? om : 0), w = len / cnt, sec = Math.min(it.sec, cnt);
         const st = b.start || (H ? 'right' : 'bottom');
         let t;                                // distance along the shelf from its left/top end
         if (it.sec >= 100) t = st === 'right' || st === 'bottom' ? len + 12 : -12;    // end caps
         else if (!b.start && short) t = len / 2;                                      // a small fixture: its middle is close enough
-        else t = st === 'right' || st === 'bottom' ? len - (it.sec - 0.5) * w : (it.sec - 0.5) * w;
+        else t = st === 'right' || st === 'bottom' ? len - (sec - 0.5) * w : (sec - 0.5) * w;
         if (!b.start && !short) how = 'section 1 end not set';
+        if (it.sec < 100 && it.sec > cnt) how = `section ${it.sec} is past the ${cnt} this aisle should have, so it's at the far end`;
         const off = 14;
         pt = H ? [r[0] + t, side < 0 ? r[1] - off : r[3] + off] : [side < 0 ? r[0] - off : r[2] + off, r[1] + t];
       } else if (r) {                         // a small box or display: anywhere beside it
@@ -2337,6 +2341,7 @@ async function findRoute({ from = null } = {}) {
   o.busy = 'Measuring the floor'; o.note = ''; o.result = null; renderPanel(); await tick();
   try {
     const G = getWalkGrid();
+    learnSections(o.items);
     const placed = placeItems(o.items);
     if (!from && !prev) {                     // reopened mid-shop with no route: carry on from the item checked off last
       const last = Object.entries(o.done).filter(([, v]) => v > 1e12).sort((a, b) => b[1] - a[1])[0];
@@ -2885,6 +2890,85 @@ function sectionPx(b) {
   steps.sort((a, b) => a - b);
   return Math.max(6, 0.35 * (steps.length ? steps[steps.length >> 1] : shelfPitch()));
 }
+
+// ---------- sections per aisle ----------
+// An aisle's section count is the number you counted if you entered one, otherwise its length over one section's width.
+// With learning on, the highest section seen in an order raises it, counted or not, and never lowers it. Sections 100
+// and up are end caps and never count; nor do sections the reader wasn't sure of. A jump past half again what the aisle
+// should hold waits for a second order to confirm it, so one misread (9 read as 90) can't stretch an aisle.
+const SEC_JUMP = 1.5;
+const shelfOf = code => { const p = pre(code), n = num(code); return !p || isNaN(n) ? '' : p + (n % 2 ? n : n - 1); };
+function secCountFor(shelf, b, len) {
+  const m = state.marks, est = Math.max(2, Math.round(len / sectionPx(b))), manual = (m.secCount || {})[shelf] || 0;
+  return Math.max(manual || est, settings.learnSections ? (m.secSeen || {})[shelf] || 0 : 0);
+}
+function secInfo(shelf) {                       // everything the Sections dialog shows for one shelf
+  const m = state.marks, b = m.blocks.find(x => x.codes.includes(shelf)), r = b && b.shelves && b.shelves[shelf];
+  if (!r || !(b.axis === 'h' || b.axis === 'v' || b.start)) return null;
+  const H = b.axis === 'h' || (b.axis !== 'v' && (b.start === 'left' || b.start === 'right')), len = H ? r[2] - r[0] : r[3] - r[1];
+  const est = Math.max(2, Math.round(len / sectionPx(b))), manual = (m.secCount || {})[shelf] || 0, seen = (m.secSeen || {})[shelf] || 0;
+  return { b, est, manual, seen, pending: (m.secPending || {})[shelf] || null, count: secCountFor(shelf, b, len) };
+}
+function learnSections(items) {
+  if (!settings.learnSections || !state.map) return;
+  const m = state.marks, order = state.order.log ? state.order.log.id : '', top = {};
+  for (const it of items) {
+    if (it.check || !(it.sec >= 1 && it.sec < 100)) continue;
+    const code = fixCode(it.code); if (!validCode(code)) continue;
+    const sh = shelfOf(code); if (sh) top[sh] = Math.max(top[sh] || 0, it.sec);
+  }
+  let changed = false;
+  for (const [sh, n] of Object.entries(top)) {
+    const info = secInfo(sh); if (!info || n <= info.count) continue;
+    const pend = (m.secPending || {})[sh];
+    if (n <= SEC_JUMP * info.count || (pend && pend.order !== order && Math.abs(pend.n - n) <= Math.max(2, 0.15 * n))) {
+      const v = pend && pend.order !== order && n > SEC_JUMP * info.count ? Math.max(pend.n, n) : n;
+      m.secSeen = { ...(m.secSeen || {}), [sh]: v };
+      if (pend && pend.n <= v) { m.secPending = { ...m.secPending }; delete m.secPending[sh]; }
+      logEvent('learn', { what: `${sh}: now ${v} sections` }); changed = true;
+    } else if (!pend || pend.n !== n) {
+      m.secPending = { ...(m.secPending || {}), [sh]: { n, order, t: Date.now() } };
+      logEvent('learn', { what: `${sh}: section ${n} is a big jump from ${info.count}; waiting for another order` }); changed = true;
+    }
+  }
+  if (changed) scheduleSave();
+}
+function secDialog(blocks, title) {
+  const m = state.marks, body = $('#dialogBody'), dlg = $('#dialog'), inputs = [];
+  const close = () => { dlg.classList.remove('on'); body.classList.remove('big'); };
+  const rows = [];
+  const askMin = ASK_LEN * shelfPitch();
+  for (const b of blocks) {
+    if (!b.start && groupLen(b) < askMin) continue;      // small fixtures put their items in the middle; counts don't apply
+    const shelves = b.codes.filter(c => num(c) % 2 && secInfo(c));
+    if (!shelves.length) continue;
+    rows.push(el('b', { cls: 'secgroup', text: shelves.length === 1 ? shelves[0] : `${shelves[0]} to ${shelves[shelves.length - 1]}` }));
+    for (const c of shelves) {
+      const i = secInfo(c), back = pre(c) + (num(c) + 1);
+      const inp = el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, max: 99, value: i.manual || '', placeholder: String(i.est), 'aria-label': `Sections in ${c}` });
+      inputs.push([c, inp]);
+      const now = i.manual ? `Counted ${i.manual}${i.count > i.manual ? `; an order showed ${i.count}, so ${i.count} is used` : ''}`
+        : i.count > i.est ? `Using ${i.count}, seen in an order (map estimate ${i.est})` : `Map estimate ${i.est}`;
+      rows.push(el('div', { cls: 'secrow' }, el('span', { cls: 'grow' }, el('b', { text: `${c} / ${back}` }), el('span', { cls: 'note', text: now })), inp,
+        i.seen ? el('button', { cls: 'linkbtn', text: 'Forget learned', on: { click: e => { pushUndo(); m.secSeen = { ...m.secSeen }; delete m.secSeen[c]; afterChange(); e.target.remove(); flash(`${c} no longer uses the learned number`); } } }) : null,
+        i.pending ? el('span', { cls: 'pend' }, el('span', { cls: 'note bad', text: `An order showed section ${i.pending.n}, far past ${i.count}. Waiting for another order to confirm it.` }),
+          el('button', { cls: 'btn alt small', text: `Use ${i.pending.n}`, on: { click: () => { pushUndo(); m.secSeen = { ...(m.secSeen || {}), [c]: i.pending.n }; m.secPending = { ...m.secPending }; delete m.secPending[c]; afterChange(); secDialog(blocks, title); } } }),
+          el('button', { cls: 'btn alt small', text: 'Ignore it', on: { click: () => { pushUndo(); m.secPending = { ...m.secPending }; delete m.secPending[c]; afterChange(); secDialog(blocks, title); } } })) : null));
+    }
+  }
+  body.classList.add('big');
+  body.replaceChildren(el('h3', { text: title }),
+    el('p', { cls: 'note', text: `Optional. Type how many sections you counted along one side (the yellow shelf tags number them). Empty uses the map's estimate. ${settings.learnSections ? 'An order with a higher section raises a count, even one you typed.' : 'Learning from orders is off in Settings.'}` }),
+    ...(rows.length ? rows : [el('p', { text: 'No measured shelves here yet.' })]),
+    el('div', { cls: 'row dlgfoot' },
+      el('button', { cls: 'btn go', text: 'Save', on: { click: () => {
+        pushUndo(); const sc = { ...(m.secCount || {}) };
+        for (const [c, inp] of inputs) { const v = Math.round(+inp.value); if (v >= 1 && v < 100) sc[c] = v; else delete sc[c]; }
+        m.secCount = sc; close(); afterChange(); flash('Saved');
+      } } }),
+      el('button', { cls: 'btn alt', text: 'Cancel', on: { click: close } })));
+  dlg.classList.add('on'); body.scrollTop = 0;
+}
 // Fixtures shorter than this many shelf-to-shelf steps (little squares, single pallets, small produce tables) only
 // hold a section or two, so they aren't worth a "which end is section 1" answer: their items go to the middle.
 const ASK_LEN = 1.5;
@@ -3025,7 +3109,8 @@ function panelSections() {
       el('div', { cls: 'links' },
         el('button', { cls: 'linkbtn', text: 'Skip', on: { click: () => goTo(nextOpen(cur)) } }),
         el('button', { cls: 'linkbtn', text: 'Answer the rest', on: { click: e => { const d = e.target.closest('.panel').querySelector('details.more'); if (d) { d.open = true; d.scrollIntoView({ block: 'nearest' }); } } } }),
-        cur.kind === 'shelf' && cur.axis ? el('button', { cls: 'linkbtn', text: cur.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }) : null)));
+        cur.kind === 'shelf' && cur.axis ? el('button', { cls: 'linkbtn', text: cur.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }) : null,
+        cur.kind === 'shelf' ? el('button', { cls: 'linkbtn', text: 'Sections in these aisles', on: { click: () => secDialog([cur.b], 'Sections in these aisles') } }) : null)));
   } else out.push(el('p', { text: asks.length ? 'Every shelf group and display strip has an answer. To change one, open More below and tap it.' : 'No shelf groups found yet. Place more aisle codes first.' }));
   const bulk = (axis, st) => { pushUndo(); let k = 0; for (const a of asks) if (!a.start && a.axis === axis) { a.start = st; k++; } flash(k ? `Set ${k}` : 'Nothing left to set'); state.sel.block = null; state.sel.shown = null; afterChange(); };
   const extra = [el('p', { cls: 'note', text: "Only aisles and longer fixtures are asked about; small squares, single pallets and small produce tables hold a section or two, so their items go to the middle. Not sure which end? Look up an item from that shelf in the Walmart app: its section number and pin show which end is low." })];
@@ -3048,6 +3133,9 @@ function panelSections() {
     }
     extra.push(el('b', { text: `Small fixtures (${small.length}, optional)` }), sl);
   }
+  extra.push(el('b', { text: 'Sections per aisle (optional)' }),
+    el('p', { cls: 'note', text: "Each aisle's section count is estimated from its length on the map, about 4 feet a section. If you count an aisle's sections in the store, typing the number in places its items more exactly." }),
+    el('button', { cls: 'btn alt small', text: 'Section counts for every aisle', on: { click: () => secDialog(m.blocks, 'Sections per aisle') } }));
   out.push(more('More: answer the rest, all of them', ...extra));
   out.push(deckFoot(null, { label: answered === asks.length ? 'Looks good, next' : 'Next' }));
   return out;
@@ -3155,10 +3243,12 @@ function serialize(withImage) {
     blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
     lines: m.lines, zoneStart: m.zoneStart || {}, notAisles: m.notAisles || [],
+    secCount: m.secCount || {}, secSeen: m.secSeen || {}, secPending: m.secPending || {},
     ...(withImage ? { mapImage: withImage } : {}),
   };
 }
 const pt2 = p => Array.isArray(p) && p.length === 2 && p.every(v => isFinite(+v)) ? p.map(Number) : null;
+const secNums = o => Object.fromEntries(Object.entries(o || {}).filter(([k, v]) => /^[A-Z]{1,3}\d{1,3}$/.test(k) && Number.isInteger(+v) && +v >= 1 && +v < 100).map(([k, v]) => [k, +v]));
 function deserialize(d) {
   const marks = unpack({
     codes: (d.codes || []).map(([c, x, y, st]) => ({ c: String(c), x: +x, y: +y, st: String(st || 'r') })),
@@ -3172,6 +3262,8 @@ function deserialize(d) {
     zones: d.zones || { cell: 36, cells: {} }, lines: d.lines || {},
     notAisles: (Array.isArray(d.notAisles) ? d.notAisles : []).map(String).filter(k => /^\d+,\d+,\d+,\d+$/.test(k)),
     zoneStart: Object.fromEntries(Object.entries(d.zoneStart || {}).filter(([, v]) => ['left', 'right', 'top', 'bottom'].includes(v)).map(([k, v]) => [String(k), v])),
+    secCount: secNums(d.secCount), secSeen: secNums(d.secSeen),
+    secPending: Object.fromEntries(Object.entries(d.secPending || {}).filter(([k, v]) => /^[A-Z]{1,3}\d{1,3}$/.test(k) && v && Number.isInteger(+v.n) && +v.n >= 1 && +v.n < 100).map(([k, v]) => [k, { n: +v.n, order: String(v.order || ''), t: +v.t || 0 }])),
   });
   return marks;
 }
@@ -3479,7 +3571,7 @@ function pageHelp() {
       step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read. Dots by the map hides the dots so you can read the labels.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
       step(3, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
       step(4, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
-      step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.'], 'clip-sections', 'Answering which end of each shelf group is section 1'),
+      step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.', "Optional: Sections in these aisles (or More, Section counts for every aisle) takes the number of sections you counted in the store. Without one, each aisle's count is estimated from its length, about 4 feet a section, and raised whenever an order shows a higher section (Settings, Learn section counts)."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
       step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
 
     sec('order', 'Taking the order screenshots',
@@ -3531,6 +3623,7 @@ function openSettings() {
     el('div', { cls: 'row', style: 'justify-content:space-between' }, el('h2', { text: 'Settings' }), el('button', { cls: 'btn alt small', text: 'Close', on: { click: closeSettings } })),
     el('section', {}, el('h3', { text: 'Routes' }),
       sw('anyExit', 'Leave by any door', "Routes can end at a different door than they start, whichever makes the walk shortest. Handy if you park between doors. You can still change it for each order.", () => { if (state.map && !state.order.result) state.order.end = settings.anyExit ? 'any' : 'auto'; }),
+      sw('learnSections', 'Learn section counts from orders', "When an order has a higher section number than an aisle is thought to have, that aisle's count goes up to match. It never goes down. End caps (sections 100 and up) are ignored, and a big jump waits for a second order to confirm it.", () => { if (state.order.result) reroute(); }),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake)),
     el('section', {}, el('h3', { text: 'Look' }), theme),
@@ -3571,7 +3664,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3588,5 +3681,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
