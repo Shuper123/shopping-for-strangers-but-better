@@ -6,7 +6,7 @@ const I_MISREAD = /^1(\d{1,2})$/;           // capital I read as 1, e.g. I31 -> 
 const WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 const ZONES = [['GR', 'Grocery', '#1f6feb'], ['MD', 'Middle', '#d29922'], ['GM', 'General merch', '#8957e5'], ['BK', 'Back', '#1a7f64'], ['FT', 'Front', '#e8251a']];
 const EXTRA_COLORS = ['#bf3989', '#0a7ea4', '#6e7781', '#9a6700'];
-const BLOCKS_V = 3;   // shelf grouping version; 3: end caps find their shelf across the whole cap, a shelf two labels reach for goes to the nearer one
+const BLOCKS_V = 4;   // shelf grouping version; 3: end caps find their shelf across the whole cap, a shelf two labels reach for goes to the nearer one
 const STATUS = { r: 'read', i: 'read, I fixed', s: 'found on a second look', p: 'partly read', u: 'placed by you' };
 
 const blankOrder = () => ({ items: [], result: null, start: 'auto', end: 'auto', cold: settings.coldLast, pins: {}, done: {}, open: null, note: '', busy: '', reading: null, loaded: false });
@@ -729,7 +729,8 @@ function measureShelves(codes, fixes = {}) {
   isShelf(0, 0);                                         // loads the map's pixels
   const W = mapPix.w, H = mapPix.h, d = mapPix.d;
   const shelf = i => { const p = i * 4, r = d[p], g = d[p + 1], b = d[p + 2], v = (r + g + b) / 3; return v >= 205 && v <= 236 && Math.max(r, g, b) - Math.min(r, g, b) < 12; };
-  const comp = new Uint16Array(W * H), comps = [null];   // pixel -> piece of shelf, filled as needed
+  const comp = new Uint16Array(W * H), comps = [null], frames = new Set();   // pixel -> piece of shelf, filled as needed
+  let outlineMed = 70;                                   // set from the label spacing below, before any shelf is filled
   const fill = i0 => {
     if (comp[i0]) return comps[comp[i0]];
     if (comps.length > 65000) return null;
@@ -746,7 +747,22 @@ function measureShelves(codes, fixes = {}) {
       if (y < H - 1 && !comp[i + W] && shelf(i + W)) { comp[i + W] = id; q.push(i + W); }
     }
     comps[id] = big || q.length < 40 ? null : [x0, y0, x1 + 1, y1 + 1];   // under 40 px: the inside of a letter
+    // A hollow outline (the store's outer wall round a garden centre, a department's border) spans more than any single
+    // shelf could in both directions yet fills little of its box. A label on it gets only the straight stretch under it.
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    if (comps[id] && Math.min(bw, bh) >= 4 * outlineMed && q.length < 0.35 * bw * bh) { comps[id] = null; frames.add(id); }
     return comps[id];
+  };
+  const straight = i0 => {                               // the straight stretch of an outline through one pixel
+    const id = comp[i0], x = i0 % W, y = (i0 - x) / W, on = (X, Y) => X >= 0 && Y >= 0 && X < W && Y < H && comp[Y * W + X] === id;
+    let l = x, r = x, t = y, b = y;
+    while (on(l - 1, y)) l--; while (on(r + 1, y)) r++; while (on(x, t - 1)) t--; while (on(x, b + 1)) b++;
+    if (b - t >= r - l) {                                // runs up and down: as thick as the outline is across here
+      let a = x, c = x; for (let Y = t; Y <= b; Y += Math.max(1, (b - t) >> 4)) { let xl = x, xr = x; while (on(xl - 1, Y)) xl--; while (on(xr + 1, Y)) xr++; if (xr - xl < 3 * (r - l + 1)) { a = Math.min(a, xl); c = Math.max(c, xr); } }
+      return [a, t, c + 1, b + 1];
+    }
+    let a = y, c = y; for (let X = l; X <= r; X += Math.max(1, (r - l) >> 4)) { let yt = y, yb = y; while (on(X, yt - 1)) yt--; while (on(X, yb + 1)) yb++; if (yb - yt < 3 * (b - t + 1)) { a = Math.min(a, yt); c = Math.max(c, yb); } }
+    return [l, a, r + 1, c + 1];
   };
   const at = (x, y) => {                                 // the shelf a label sits on, skipping bits inside the letters
     x = Math.round(x); y = Math.round(y);
@@ -756,7 +772,7 @@ function measureShelves(codes, fixes = {}) {
       if (X >= 0 && Y >= 0 && X < W && Y < H && shelf(Y * W + X)) cands.push([dx * dx + 2 * dy * dy, Y * W + X]);
     }
     cands.sort((a, b) => a[0] - b[0]);
-    for (const [, i] of cands) { const r = fill(i); if (r) return r; }
+    for (const [, i] of cands) { const r = fill(i); if (r) return r; if (frames.has(comp[i])) return straight(i); }
     return null;
   };
   const list = codes.filter(r => !isNaN(num(r.c)));
@@ -766,6 +782,7 @@ function measureShelves(codes, fixes = {}) {
   for (const rs of Object.values(byPre)) { rs.sort((a, b) => num(a.c) - num(b.c)); for (let i = 1; i < rs.length; i++) if (num(rs[i].c) - num(rs[i - 1].c) === 2) steps.push(Math.abs(rs[i].x - rs[i - 1].x) + Math.abs(rs[i].y - rs[i - 1].y)); }
   steps.sort((a, b) => a - b);
   const med = steps.length ? steps[steps.length >> 1] : 70;
+  outlineMed = med;
   const own = {};
   for (const r of list) own[r.c] = fixes[r.c] || at(r.x, r.y);
   const shape = r => { const w = r[2] - r[0], h = r[3] - r[1]; return w >= 1.6 * h ? 'h' : h >= 1.6 * w ? 'v' : 'x'; };
@@ -1418,7 +1435,7 @@ function renderHint() {
   let msg = '';
   if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
   else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
-  else if (state.mode === 'fix') msg = 'Tap the spot on the map where you found it';
+  else if (state.mode === 'fix') msg = state.sel.fixKind === 'aisle' ? `Tap where ${state.sel.addCode}'s label would be, at the end of its shelf${state.sel.addFor !== state.sel.addCode ? ` (${state.sel.addFor} is its back)` : ''}` : 'Tap the spot on the map where you found it';
   else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
   else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
   else if (state.mode === 'erase') msg = 'Erasing: drag over painted squares';
@@ -2129,10 +2146,44 @@ async function findRoute({ from = null } = {}) {
 }
 // "Not here?": the driver taps where they found it. The spot is saved with the map for that aisle and section.
 function startFix(items, kind) { state.sel.fixIds = items.map(it => it.id); state.sel.fixKind = kind; setMode('fix'); }
+// An aisle in an order that isn't on the map: tap where its label would be and it's on the map for good.
+// The map labels odd numbers only, so an even aisle adds the odd shelf it's the back of.
+function addAisleFrom(it) {
+  const code = fixCode(it.code), p = pre(code), n = num(code);
+  state.sel.addCode = p + (n % 2 ? n : n - 1); state.sel.addFor = code;
+  startFix([it], 'aisle');
+}
+function addCodeAt(c, pt) {
+  const m = state.marks;
+  pushUndo();
+  if (!codeOf(c)) m.codes.push({ c, x: Math.round(pt.x * 10) / 10, y: Math.round(pt.y * 10) / 10, st: 'u' });
+  m.review = m.review.filter(x => x !== c);
+  try { regroup(); } catch (e) { /* placed at its label until the shelves are grouped again */ }
+  scheduleSave();
+  return m.blocks.find(b => b.codes.includes(c)) || null;
+}
+// right after adding an aisle by hand: which end is section 1, if its shelf is long enough to matter
+function askEnd(b, c, after) {
+  if (!b || b.start || groupLen(b) < ASK_LEN * shelfPitch()) { if (after) after(); return; }
+  const body = $('#dialogBody'), dlg = $('#dialog');
+  const ends = b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : b.axis === 'v' ? [['top', 'Top end'], ['bottom', 'Bottom end']] : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
+  const done = v => { dlg.classList.remove('on'); if (v) { pushUndo(); b.start = v; scheduleSave(); } if (after) after(); };
+  body.replaceChildren(el('h3', { text: `Which end of ${c} is section 1?` }), el('p', { text: 'As the map shows it on screen. Not sure? Skip it; you can answer it later in Maps, step 5.' }),
+    el('div', { cls: 'chips big' + (b.axis === 'h' || b.axis === 'v' ? '' : ' four') }, ...ends.map(([v, t]) => el('button', { cls: 'chip', text: t, on: { click: () => done(v) } }))),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Skip', on: { click: () => done(null) } })));
+  dlg.classList.add('on');
+}
 function foundHere(pt) {
   const o = state.order, m = state.marks, its = o.items.filter(it => (state.sel.fixIds || []).includes(it.id));
   state.mode = 'pan'; cv.style.cursor = 'grab'; renderHint();
   if (!its.length) return;
+  if (state.sel.fixKind === 'aisle') {
+    const c = state.sel.addCode, b = addCodeAt(c, pt);
+    flash(`${c} is on the map now`);
+    saveOrder();
+    askEnd(b, c, () => { if (o.result) reroute(); else renderPanel(); });
+    return;
+  }
   pushUndo();
   let saved = 0;
   for (const it of its) { const code = fixCode(it.code); if (validCode(code)) { m.fixes = { ...(m.fixes || {}), [code + '|' + it.sec]: [Math.round(pt.x), Math.round(pt.y)] }; saved++; } }
@@ -2234,8 +2285,14 @@ function panelShop() {
     });
     out.push(el('p', { cls: 'note', text: 'Tap a stop to check it off. More has "Not here?" for an item that was somewhere else.' }), list);
     if (r.unplaced.length) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'Not on the route' }),
-      ...r.unplaced.map(p => el('div', { cls: 'row' }, el('span', { cls: 'grow', text: `${p.it.name || 'Item'} (${p.code || 'no aisle'}): ${p.why}` }),
-        validCode(p.code) ? el('button', { cls: 'btn alt small', text: 'Place it on the map', on: { click: () => startFix([p.it], 'place') } }) : null))));
+      ...r.unplaced.map(p => {
+        const missing = validCode(p.code) && !onMapCode(p.code);
+        return el('div', { cls: 'unplaced' }, el('span', { text: `${p.it.name || 'Item'} (${p.code || 'no aisle'}): ${p.why}` }),
+          el('div', { cls: 'row' },
+            missing ? el('button', { cls: 'btn small', text: `Add ${p.code} to the map`, on: { click: () => addAisleFrom(p.it) } }) : null,
+            validCode(p.code) ? el('button', { cls: 'btn alt small', text: missing ? 'Just this item' : 'Place it on the map', on: { click: () => startFix([p.it], 'place') } }) : null));
+      }),
+      el('p', { cls: 'note', text: 'Adding an aisle saves it with the map, so every order after this one uses it. "Just this item" only saves this aisle and section.' })));
   }
   // the item list
   const unsure = o.items.filter(it => it.check || !onMapCode(fixCode(it.code))).length;
@@ -2398,6 +2455,7 @@ function panelCodes() {
       el('div', { cls: 'row' },
         sc.st === 'p' ? el('button', { cls: 'btn small', text: 'Looks right', on: { click: () => { pushUndo(); sc.st = 'u'; const nx = m.codes.find(r => r.st === 'p'); state.sel.code = nx ? nx.c : null; if (nx) centerOn(nx.x, nx.y, Math.max(state.view.s, 0.9)); afterChange(); } } }) : null,
         el('button', { cls: 'btn alt small', text: 'Move', on: { click: () => setMode('place', { place: sc.c, queue: false }) } }),
+        el('button', { cls: 'btn alt small', text: 'Draw its shelf', on: { click: () => setMode('shelfbox', { fixCode: sc.c }) } }),
         el('button', { cls: 'btn danger small', text: 'Delete', on: { click: () => { pushUndo(); m.codes = m.codes.filter(r => r !== sc); state.sel.code = null; afterChange(); } } })),
       more('Rename', el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn alt small', text: 'Rename', on: { click: () => {
         const v = nameIn.value.trim().toUpperCase();
@@ -2413,6 +2471,16 @@ function panelCodes() {
       m.review.length ? el('button', { cls: 'btn' + (state.mode === 'place' ? ' on' : ''), text: state.mode === 'place' ? `Placing ${state.sel.place || ''}` : `Place ${m.review[0]}`, on: { click: () => setMode('place', { place: m.review[0], queue: true }) } }) : null,
       partly.length ? el('button', { cls: 'btn alt', text: `Check ${partly[0].c}`, on: { click: () => { const r = partly[0]; state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }) : null));
   if (!m.review.length && !partly.length && !sc) out.push(el('p', { text: 'Every code the reader found is on the map. Red dots were read, blue ones you placed. Tap a dot to move or rename it.' }));
+  const quickIn = el('input', { type: 'text', placeholder: 'Missing aisle, like A33', 'aria-label': 'Missing aisle', autocapitalize: 'characters', size: 12 });
+  const addQuick = () => {
+    const v = quickIn.value.trim().toUpperCase();
+    if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+    const n = num(v), c = pre(v) + (n % 2 ? n : n - 1);
+    if (codeOf(c)) { flash(`${c} is already on the map`); const r = codeOf(c); centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); return; }
+    setMode('place', { place: c, queue: false });
+  };
+  quickIn.addEventListener('keydown', e => { if (e.key === 'Enter') addQuick(); });
+  if (!sc && !m.review.length && !partly.length) out.push(el('div', { cls: 'row' }, quickIn, el('button', { cls: 'btn alt small', text: 'Add and place', on: { click: addQuick } })));
   const find = el('input', { type: 'text', placeholder: 'Like A13', 'aria-label': 'Find a code', autocapitalize: 'characters', size: 8 });
   const doFind = () => { const c = find.value.trim().toUpperCase(), r = codeOf(c); if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
   find.addEventListener('keydown', e => { if (e.key === 'Enter') doFind(); });
@@ -3033,7 +3101,7 @@ function pageHelp() {
       el('ul', {},
         li(b('An item is in the wrong aisle. '), 'Open Items and compare its aisle and section with your screenshot. If the reading was right and the store is different, use Not here? when you find it.'),
         li(b("The map screenshots didn't line up. "), 'Retake them at one zoom with more overlap, so each pair shares a few aisle labels.'),
-        li(b('An aisle is missing from the map. '), 'Edit the map, go to Aisle codes, and use Add a code that is not listed.'),
+        li(b('An aisle is missing from the map. '), "When an order has it, the Shop tab offers Add it to the map: tap where its label would be, at the end of its shelf, and it's saved for every order after. Or edit the map, go to Codes and type it in. Draw its shelf there if the outline looks wrong."),
         li(b("A route won't start where you parked. "), 'Mark that entrance in the Doors step.'))),
 
     sec('privacy', 'Privacy, terms and credits',
@@ -3093,7 +3161,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 loadSettings();
 state.order = blankOrder();
 {
