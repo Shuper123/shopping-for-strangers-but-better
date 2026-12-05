@@ -9,7 +9,7 @@ const EXTRA_COLORS = ['#bf3989', '#0a7ea4', '#6e7781', '#9a6700'];
 const BLOCKS_V = 4;   // shelf grouping version; 3: end caps find their shelf across the whole cap, a shelf two labels reach for goes to the nearer one
 const STATUS = { r: 'read', i: 'read, I fixed', s: 'found on a second look', p: 'partly read', u: 'placed by you' };
 
-const blankOrder = () => ({ items: [], result: null, start: 'auto', end: 'auto', cold: settings.coldLast, pins: {}, done: {}, open: null, note: '', busy: '', reading: null, loaded: false });
+const blankOrder = () => ({ items: [], result: null, start: 'auto', end: settings.anyExit ? 'any' : 'auto', cold: settings.coldLast, pins: {}, done: {}, open: null, note: '', busy: '', reading: null, loaded: false });
 const state = {
   tab: 'shop',                   // shop, maps or help
   editing: false,                // a map is open in the Maps setup steps
@@ -24,7 +24,7 @@ const state = {
   view: { s: 1, tx: 0, ty: 0, auto: true },
   mode: 'pan',
   sel: { code: null, place: null, zone: 'GR', block: null },
-  showCodes: true,
+  showDots: true,
   saving: { busy: false, again: false, last: 0, err: '' },
   staleAssets: [],               // map pictures a rebuild replaced, deleted after the next save
   order: null,
@@ -97,7 +97,7 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, awake: true, theme: 'auto' };
+const settings = { coldLast: true, anyExit: false, awake: true, theme: 'auto' };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
 function applyTheme() { if (settings.theme === 'light' || settings.theme === 'dark') document.documentElement.dataset.theme = settings.theme; else document.documentElement.removeAttribute('data-theme'); }
@@ -1181,7 +1181,7 @@ function render() {
   };
   if (route) {
     if (route.startPt) { const q = toScreen(route.startPt[0], route.startPt[1]); q.y -= 28; badge(q, 'Start', '#137a52'); }
-    if (route.endPt) { const q = toScreen(route.endPt[0], route.endPt[1]); q.y -= route.startPt && route.endPt[0] === route.startPt[0] && route.endPt[1] === route.startPt[1] ? 52 : 0; badge(q, 'End', '#137a52'); }
+    if (route.endPt) { const q = toScreen(route.endPt[0], route.endPt[1]); q.y -= route.startPt && route.endPt[0] === route.startPt[0] && route.endPt[1] === route.startPt[1] ? 52 : 28; badge(q, 'End', '#137a52'); }   // above the door icon, or above Start
     // checked-off stops underneath, then the rest with lower numbers on top, and the next stop last and green
     const small = v.s < 0.3, isDone = k => stopDone(route.stops[k]);
     const next = route.stops.findIndex(x => !stopDone(x));
@@ -1193,6 +1193,7 @@ function render() {
     for (const b of state.marks.blocks) {
       if (!b.start) continue;
       const sel = b.id === state.sel.block;
+      if (!sel && !state.showDots) continue;            // the Dots button hides all but the group you're on
       const rs = b.shelves ? Object.values(b.shelves) : [blockRect(b)].filter(Boolean);
       for (const r of rs) {
         const pt = shelfEnd(r, b.start); if (!pt) continue;
@@ -1223,7 +1224,7 @@ function render() {
       g.strokeStyle = '#e8251a'; g.lineWidth = on ? 4 : 2.5; g.strokeRect(x, y, w, h);
     });
   }
-  if (state.showCodes && !unlOn && (st === 'codes' || st === 'map')) {
+  if (state.showDots && !unlOn && (st === 'codes' || st === 'map')) {
     for (const r of state.marks.codes) {
       const q = toScreen(r.x, r.y);
       if (q.x < -10 || q.y < -10 || q.x > cv.width / d + 10 || q.y > cv.height / d + 10) continue;
@@ -1365,6 +1366,7 @@ cv.addEventListener('wheel', e => { if (!state.map) return; e.preventDefault(); 
 $('#zIn').onclick = () => { const r = viewer.getBoundingClientRect(); zoomAt(1.4, r.width / 2, r.height / 2); };
 $('#zOut').onclick = () => { const r = viewer.getBoundingClientRect(); zoomAt(1 / 1.4, r.width / 2, r.height / 2); };
 $('#zFit').onclick = fit;
+$('#dotsBtn').onclick = () => { state.showDots = !state.showDots; $('#dotsBtn').setAttribute('aria-pressed', String(state.showDots)); draw(); };
 $('#undoBtn').onclick = () => {
   const snap = state.undo.pop();
   if (!snap) { flash('Nothing to undo'); return; }
@@ -2188,7 +2190,7 @@ async function findRoute({ from = null } = {}) {
     else starts = m.doors.map((p, k) => doorEnd(k));
     // the walk ends at a door: back out the one you came in (checkout is on the way), another you pick, or the nearest one from where you are
     if (/^door:\d+$/.test(o.end) && m.doors[+o.end.slice(5)]) ends = [doorEnd(+o.end.slice(5))];
-    else if (from) ends = m.doors.map((p, k) => doorEnd(k));
+    else if (from || o.end === 'any') ends = m.doors.map((p, k) => doorEnd(k));   // any door: whichever makes the walk shortest
     else ends = [{ pt: null, name: '', kind: 'back' }];
     const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length;
     const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1]))];
@@ -2425,8 +2427,10 @@ function panelShop() {
     el('div', { cls: 'chips' }, chip(o.start === 'auto', m.doors.length > 1 ? 'Best door' : doorNames[0] || 'Door', () => { o.start = 'auto'; changed(); }),
       ...(m.doors.length > 1 ? m.doors.map((_, k) => chip(o.start === 'door:' + k, doorNames[k], () => { o.start = 'door:' + k; changed(); })) : [])),
     m.doors.length > 1 ? el('h3', { text: 'End at' }) : null,
-    m.doors.length > 1 ? el('div', { cls: 'chips' }, chip(!/^door:\d+$/.test(o.end), 'The door I came in', () => { o.end = 'auto'; changed(); }),
+    m.doors.length > 1 ? el('div', { cls: 'chips' }, chip(o.end !== 'any' && !/^door:\d+$/.test(o.end), 'The door I came in', () => { o.end = 'auto'; changed(); }),
+      chip(o.end === 'any', 'Any door', () => { o.end = 'any'; changed(); }),
       ...m.doors.map((_, k) => chip(o.end === 'door:' + k, doorNames[k], () => { o.end = 'door:' + k; changed(); }))) : null,
+    m.doors.length > 1 && o.start === 'auto' && o.end === 'any' ? el('p', { cls: 'note', text: 'Best door in, any door out: the route picks both, whichever makes the walk shortest.' }) : null,
     el('p', { cls: 'note', text: 'Routes end at a door. Checkout is on the way out, so it counts in the walk.' }));
   out.push(opts);
   if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
@@ -2444,6 +2448,7 @@ function renderPanel() {
   const f = k === 'work' ? panelShop : { map: panelMap, codes: panelCodes, doors: panelDoors, sections: panelSections, displays: panelDisplays, save: panelSave }[state.step];
   panel.replaceChildren(...f().filter(Boolean));
   $('#undoBtn').disabled = !state.undo.length;
+  { const b = $('#dotsBtn'), st = state.tab === 'maps' && state.editing ? state.step : ''; b.hidden = !(st === 'map' || st === 'codes' || st === 'sections'); b.setAttribute('aria-pressed', String(state.showDots)); }
   if (k === 'work') { document.body.classList.toggle('shopping', !!state.order.result); renderNextbar(); keepAwake(); }
 }
 function renderProgress() {
@@ -2638,8 +2643,7 @@ function panelCodes() {
       setMode('place', { place: v, queue: false });
     } } })),
     ...lists,
-    el('p', { cls: 'note', text: 'The map labels only odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3.' }),
-    el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: state.showCodes, on: { change: e => { state.showCodes = e.target.checked; draw(); } } }), 'Show code dots')));
+    el('p', { cls: 'note', text: 'The map labels only odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3. The Dots button by the map hides the dots so you can read the labels under them.' })));
   out.push(deckFoot(null, { label: m.review.length || partly.length ? 'Next' : 'Looks good, next' }));
   return out;
 }
@@ -3274,10 +3278,10 @@ function pageHelp() {
     sec('setup', 'Making a map, step by step',
       p('On the Maps tab, tap New map. Each step fits on one screen: the map on top, what to do under it, and an orange button at the bottom that moves you on. The numbers across the top jump to any step.'),
       step(1, 'Screenshots', ['Choose your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on.', 'If it warns that part of the store may be missing, tap Show me. If that part really is missing, tap Add a screenshot. If your screenshots do cover the whole store, tap Looks good and carry on.']),
-      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
+      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read. Dots by the map hides the dots so you can read the labels.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
       step(3, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
       step(4, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
-      step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
+      step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.'], 'clip-sections', 'Answering which end of each shelf group is section 1'),
       step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
 
     sec('order', 'Taking the order screenshots',
@@ -3294,7 +3298,7 @@ function pageHelp() {
         li(b('Not here? '), "If an item wasn't where the app put it, tap More, then Not here?, then tap where you found it. The app remembers that spot for this store and uses it next time."),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
         li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
-        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by; normally it is the one you came in.')),
+        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.')),
       p("The summary shows how much shorter the route is than walking Spark's list in order.")),
 
     sec('share', 'Sharing maps',
@@ -3326,6 +3330,7 @@ function openSettings() {
   body.replaceChildren(
     el('div', { cls: 'row', style: 'justify-content:space-between' }, el('h2', { text: 'Settings' }), el('button', { cls: 'btn alt small', text: 'Close', on: { click: closeSettings } })),
     el('section', {}, el('h3', { text: 'Routes' }),
+      sw('anyExit', 'Leave by any door', "Routes can end at a different door than they start, whichever makes the walk shortest. Handy if you park between doors. You can still change it for each order.", () => { if (state.map && !state.order.result) state.order.end = settings.anyExit ? 'any' : 'auto'; }),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake)),
     el('section', {}, el('h3', { text: 'Look' }), theme),
@@ -3365,7 +3370,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.5.2';
 loadSettings();
 state.order = blankOrder();
 {
