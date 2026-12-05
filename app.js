@@ -1648,11 +1648,12 @@ async function readOrder(files, { merge = false } = {}) {
 function mergeItems(fresh) {
   const o = state.order, words = s => new Set((s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(w => w.length > 1).slice(0, 8));
   const same = (a, b) => {
-    if (fixCode(a.code) !== fixCode(b.code) || +a.sec !== +b.sec) return false;
+    if (+a.sec !== +b.sec) return false;
     const A = words(a.name), B = words(b.name);
-    if (!A.size || !B.size) return true;
     let k = 0; for (const w of A) if (B.has(w)) k++;
-    return k / Math.min(A.size, B.size) >= 0.6;
+    const share = A.size && B.size ? k / Math.min(A.size, B.size) : null;
+    if (fixCode(a.code) === fixCode(b.code)) return share === null || share >= 0.6;
+    return share !== null && k >= 3 && share >= 0.8;      // same name and section: the aisle was misread in one of the two reads
   };
   const used = new Set(), added = [], t = Date.now();
   for (const it of fresh) {
@@ -1737,7 +1738,15 @@ function readCode(raw) {
   const m = t.match(/^([A-Z]{1,3})(.*)$/);
   if (!m) return { code: t || '?', note: '' };
   const p = m[1], rest = m[2];
-  if (!/^[0-9OIL|!]+$/.test(rest)) return { code: p + (rest.replace(/[^0-9?]/g, '?') || '?'), note: '' };   // an unclear character: you check it
+  // A digit read as a look-alike letter ("ACS" for AC5, "A1S" for A15): taken only if that makes an aisle on this map
+  const look = r => r.replace(/O/g, '0').replace(/[IL|!]/g, '1').replace(/S/g, '5').replace(/Z/g, '2').replace(/B/g, '8').replace(/G/g, '6');
+  if (!/^[0-9OIL|!]+$/.test(rest)) {
+    for (let k = 0; k <= 2 && k < p.length; k++) {
+      const p2 = p.slice(0, p.length - k), r2 = p.slice(p.length - k) + rest;
+      if (r2 && /^[0-9OILSZBG|!]+$/.test(r2) && onMapCode(p2 + look(r2))) return { code: p2 + look(r2), note: `read as ${p + rest}` };
+    }
+    return { code: p + (rest.replace(/[^0-9?]/g, '?') || '?'), note: '' };   // an unclear character: you check it
+  }
   const digits = r => r.replace(/O/g, '0').replace(/[IL|!]/g, '1');
   const full = p + digits(rest);
   if (onMapCode(full) || rest.length === 1) return { code: full, note: '' };
@@ -3664,7 +3673,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3681,5 +3690,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
