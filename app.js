@@ -328,7 +328,7 @@ function detectLayout(list) {
         if (nx < gx0) gx0 = nx; if (nx > gx1) gx1 = nx; if (ny < gy0) gy0 = ny; if (ny > gy1) gy1 = ny;
       }
     }
-    rects.push([(gx0 - 3) * q - x0, (gy0 - 3) * q - y0, (gx1 + 4) * q - x0, (gy1 + 4) * q - y0]);
+    rects.push([(gx0 - 7) * q - x0, (gy0 - 7) * q - y0, (gx1 + 8) * q - x0, (gy1 + 8) * q - y0]);   // the button and its soft shadow
   }
   // join overlapping boxes, keep them inside the band
   for (let changed = true; changed;) {
@@ -590,8 +590,31 @@ function findCuts(map) {
     cov[i] = 1;
     if (d[p] + d[p + 1] + d[p + 2] < 3 * 251) { store[i] = 1; const x = i % w, y = (i - x) / w; if (x < sx0) sx0 = x; if (x > sx1) sx1 = x; if (y < sy0) sy0 = y; if (y > sy1) sy1 = y; }
   }
+  // A small uncovered hole with screenshot all around it is where a button was cut out, not a piece of store
+  // nobody photographed: count it as covered.
+  {
+    const out = new Uint8Array(N), q2 = [];
+    for (let x = 0; x < w; x++) for (const y of [0, h - 1]) { const i = y * w + x; if (!cov[i] && !out[i]) { out[i] = 1; q2.push(i); } }
+    for (let y = 0; y < h; y++) for (const x of [0, w - 1]) { const i = y * w + x; if (!cov[i] && !out[i]) { out[i] = 1; q2.push(i); } }
+    for (let t = 0; t < q2.length; t++) {
+      const i = q2[t], x = i % w, y = (i - x) / w;
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) if (j >= 0 && !cov[j] && !out[j]) { out[j] = 1; q2.push(j); }
+    }
+    const seen = new Uint8Array(N), maxHole = Math.max(400, Math.round(110000 / (q * q)));   // about 330 x 330 map pixels
+    for (let i0 = 0; i0 < N; i0++) {
+      if (cov[i0] || out[i0] || seen[i0]) continue;
+      const comp = [i0]; seen[i0] = 1;
+      for (let t = 0; t < comp.length; t++) {
+        const i = comp[t], x = i % w, y = (i - x) / w;
+        for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) if (j >= 0 && !cov[j] && !out[j] && !seen[j]) { seen[j] = 1; comp.push(j); }
+      }
+      if (comp.length <= maxHole) for (const i of comp) cov[i] = 2;
+    }
+  }
   const open = (x, y) => x < 0 || y < 0 || x >= w || y >= h || !cov[y * w + x];
   const flag = new Uint8Array(N), lum = i => (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
+  // store floor is one flat grey; a shadow fades from grey to white
+  const flat = i => { const x = i % w, v = lum(i); let k = 0, n = 0; for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) { if (j < 0 || j >= N || cov[j] !== 1) continue; n++; if (Math.abs(lum(j) - v) <= 3) k++; } return n > 0 && k * 2 >= n; };
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const i = y * w + x;
     if (!store[i]) continue;
@@ -613,13 +636,13 @@ function findCuts(map) {
     const cx = Math.min(2, Math.max(0, Math.floor(3 * (x - sx0) / Math.max(1, sx1 - sx0 + 1)))), cy = Math.min(2, Math.max(0, Math.floor(3 * (y - sy0) / Math.max(1, sy1 - sy0 + 1))));
     const k = cy * 3 + cx, c = cells.get(k) || { n: 0, x0: w, x1: 0, y0: h, y1: 0, floor: 0, wall: 0 };
     c.n++; if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
-    if (flag[i] === 2) { const v = lum(i); if (v >= 236) c.floor++; else if (v <= 222) c.wall++; }
+    if (flag[i] === 2) { const v = lum(i); if (v >= 236 && v <= 250 && flat(i)) c.floor++; else if (v <= 222) c.wall++; }
     cells.set(k, c);
   }
   const names = ['top left', 'top', 'top right', 'left side', 'middle', 'right side', 'bottom left', 'bottom', 'bottom right'], out = [];
   for (const [k, c] of [...cells.entries()].sort((a, b) => a[0] - b[0])) {
     if (c.n < 8) continue;                     // under ~30 px of cut edge is noise
-    if (c.floor < c.wall) continue;            // the outer wall itself sits at the edge: the store is closed there
+    if (c.floor < c.wall || c.floor < 4) continue;   // the outer wall itself sits at the edge, or no real floor: the store is closed there
     out.push({ r: [c.x0 * q, c.y0 * q, (c.x1 + 1) * q, (c.y1 + 1) * q], where: names[k], n: c.n });
   }
   return out;
@@ -1048,7 +1071,7 @@ function render() {
     for (let j = Math.max(0, Math.floor(a.y / cell)); j * cell <= Math.min(state.map.h, b.y); j++) { g.moveTo(Math.max(0, a.x), j * cell); g.lineTo(Math.min(state.map.w, b.x), j * cell); }
     g.stroke();
   }
-  const boxes = [...state.marks.checkouts, ...(gesture && gesture.box ? [gesture.box.r] : [])];
+  const boxes = gesture && gesture.box ? [gesture.box.r] : [];
   if (boxes.length) {
     g.fillStyle = 'rgba(232,37,26,.12)'; g.strokeStyle = '#e8251a'; g.lineWidth = 3 / v.s; g.setLineDash([10 / v.s, 6 / v.s]);
     for (const co of boxes) { g.fillRect(co[0], co[1], co[2] - co[0], co[3] - co[1]); g.strokeRect(co[0], co[1], co[2] - co[0], co[3] - co[1]); }
@@ -1088,7 +1111,6 @@ function render() {
     g.strokeStyle = '#fff'; g.lineWidth = small ? 1.5 : 2; g.stroke();
     g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, q.x, q.y + 0.5);
   };
-  if (st === 'doors') state.marks.checkouts.forEach((co, i) => badge(toScreen(co[0], co[1]), 'SC ' + (i + 1), '#e8251a'));
   if (route) {
     if (route.startPt) { const q = toScreen(route.startPt[0], route.startPt[1]); q.y -= 28; badge(q, 'Start', '#137a52'); }
     if (route.endPt) { const q = toScreen(route.endPt[0], route.endPt[1]); q.y -= route.startPt && route.endPt[0] === route.startPt[0] && route.endPt[1] === route.startPt[1] ? 52 : 0; badge(q, 'End', '#137a52'); }
@@ -1139,11 +1161,6 @@ function render() {
     g.strokeStyle = '#e8251a'; g.lineWidth = 3; g.beginPath(); g.arc(q.x, q.y, 16, 0, 7); g.stroke();
     g.font = '700 14px system-ui,sans-serif'; const w = g.measureText(sc.c).width + 14;
     g.fillStyle = '#0c0d0e'; g.fillRect(q.x + 18, q.y - 26, w, 24); g.fillStyle = '#fff'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(sc.c, q.x + 25, q.y - 14);
-  }
-  if (state.marks.pickup && (st === 'doors' || st === 'shop')) {
-    const q = toScreen(state.marks.pickup[0], state.marks.pickup[1]);
-    g.fillStyle = '#137a52'; g.beginPath(); g.arc(q.x, q.y, 15, 0, 7); g.fill(); g.strokeStyle = '#fff'; g.lineWidth = 2; g.stroke();
-    g.fillStyle = '#fff'; g.font = '800 13px system-ui,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('P', q.x, q.y + 0.5);
   }
   for (const [x, y] of state.marks.doors) {
     const q = toScreen(x, y);
@@ -1211,7 +1228,7 @@ cv.addEventListener('pointerdown', e => {
   if (pts.size === 1) {
     gesture = { type: 'one', sx: p.x, sy: p.y, lx: p.x, ly: p.y, t: performance.now(), moved: false };
     if (state.mode === 'paint' || state.mode === 'erase') { pushUndo(); gesture.paint = true; paintAt(toMap(p.x, p.y)); }
-    if (state.mode === 'box' || state.mode === 'shelfbox') { pushUndo(); const m = toMap(p.x, p.y); gesture.box = { a: m, r: [m.x, m.y, m.x, m.y] }; }
+    if (state.mode === 'shelfbox') { pushUndo(); const m = toMap(p.x, p.y); gesture.box = { a: m, r: [m.x, m.y, m.x, m.y] }; }
   } else if (pts.size === 2) {
     const [a, b] = [...pts.values()];
     if (gesture && gesture.box) gesture.box = null;
@@ -1308,11 +1325,6 @@ function tap(m, screen) {
     if (next) state.sel.place = next; else { state.sel.place = null; state.mode = 'pan'; }
     afterChange(); return;
   }
-  if (state.mode === 'pickup') {
-    pushUndo();
-    state.marks.pickup = state.marks.pickup && near(state.marks.pickup[0], state.marks.pickup[1], 22) ? null : [Math.round(m.x), Math.round(m.y)];
-    state.mode = 'pan'; afterChange(); return;
-  }
   if (state.mode === 'fix') { foundHere(m); return; }
   if (state.mode === 'door') {
     pushUndo();
@@ -1338,36 +1350,6 @@ function tap(m, screen) {
     if (best && state.step === 'map') go('codes'); else { renderPanel(); draw(); }
   }
 }
-function revealViewer() {
-  if (!window.matchMedia('(max-width:900px)').matches) return;
-  const r = viewer.getBoundingClientRect();
-  if (r.top < -40 || r.bottom > innerHeight + 40) viewer.scrollIntoView({ block: 'start', behavior: 'smooth' });
-}
-function setMode(mode, extra = {}) {
-  state.mode = mode; Object.assign(state.sel, extra);
-  if (mode !== 'pan') revealViewer();
-  cv.style.cursor = mode === 'pan' ? 'grab' : 'crosshair';
-  renderHint(); renderPanel(); draw();
-}
-function renderHint() {
-  const h = $('#hint'); h.replaceChildren();
-  let msg = '';
-  if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
-  else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
-  else if (state.mode === 'pickup') msg = 'Tap the pickup area, where you get carts and drop off orders';
-  else if (state.mode === 'fix') msg = 'Tap the spot on the map where you found it';
-  else if (state.mode === 'box') msg = `Drag a box over each self-checkout area (${state.marks.checkouts.length} so far)`;
-  else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
-  else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
-  else if (state.mode === 'erase') msg = 'Erasing: drag over painted squares';
-  else if (state.mode === 'line') msg = `Tap ${state.sel.zone} displays in number order, starting with 1`;
-  if (!msg) { h.classList.remove('on'); return; }
-  h.append(el('span', { text: msg, style: 'flex:1' }));
-  if (state.mode === 'place' && state.sel.queue) h.append(el('button', { text: 'Skip', on: { click: () => { const r = state.marks.review, i = r.indexOf(state.sel.place); const next = r[(i + 1) % r.length]; state.sel.place = next === state.sel.place ? null : next; if (!state.sel.place) setMode('pan'); else renderHint(); } } }));
-  h.append(el('button', { text: 'Done', on: { click: () => setMode('pan', { place: null, queue: false }) } }));
-  h.classList.add('on');
-}
-
 // ---------- tabs, views, steps ----------
 const panel = $('#panel'), page = $('#page');
 function viewKind() {
@@ -1400,7 +1382,7 @@ function setTab(t, opts = {}) {
 }
 $('#tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
 addEventListener('hashchange', () => { const t = location.hash.slice(1).split('-')[0]; if (t && t !== state.tab) setTab(t, { keepHash: true }); });
-$('#backToMaps').addEventListener('click', () => { state.editing = false; setTab('maps'); });
+$('#backToMaps').addEventListener('click', () => { flushSave(); state.editing = false; setTab('maps'); });
 function revealViewer() {
   if (!window.matchMedia('(max-width:900px)').matches) return;
   const r = viewer.getBoundingClientRect();
@@ -1417,9 +1399,7 @@ function renderHint() {
   let msg = '';
   if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
   else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
-  else if (state.mode === 'pickup') msg = 'Tap the pickup area, where you get carts and drop off orders';
   else if (state.mode === 'fix') msg = 'Tap the spot on the map where you found it';
-  else if (state.mode === 'box') msg = `Drag a box over each self-checkout area (${state.marks.checkouts.length} so far)`;
   else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
   else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
   else if (state.mode === 'erase') msg = 'Erasing: drag over painted squares';
@@ -1435,6 +1415,8 @@ function go(step) {
   if (state.mode !== 'pan') setMode('pan', { place: null, queue: false });
   if (state.tab !== 'maps') { state.tab = 'maps'; try { history.replaceState(null, '', '#maps'); } catch (e) { /* no matter */ } }
   renderAll();
+  if (state.map && step !== 'sections') requestAnimationFrame(fit);
+  if (step === 'doors' && state.map) setMode('door');
 }
 function renderSteps() {
   for (const b of document.querySelectorAll('#steps button')) {
@@ -2039,7 +2021,7 @@ function reroute() {
 }
 async function findRoute({ from = null } = {}) {
   const o = state.order, m = state.marks;
-  if (!m.doors.length && !m.pickup) { o.note = 'This map needs a door to start from. Mark doors under Maps, step 3.'; renderPanel(); return; }
+  if (!m.doors.length) { o.note = 'This map needs a door to start from. Mark doors under Maps, step 3.'; renderPanel(); return; }
   const prev = o.result;
   o.busy = 'Measuring the floor'; o.note = ''; o.result = null; renderPanel(); await tick();
   try {
@@ -2054,17 +2036,17 @@ async function findRoute({ from = null } = {}) {
       if (st) st.items.push(p); else stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p] });
     }
     if (!stops.length && !keep.length) { o.busy = ''; o.note = 'None of the items could be placed on this map.'; renderPanel(); return; }
-    const doorNames = sideNames(m.doors, 'door'), checks = m.checkouts.map(r => [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]), checkNames = sideNames(checks, 'self-checkout');
+    const doorNames = sideNames(m.doors, 'door'), doorEnd = k => ({ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door' });
     let starts, ends;
     if (from) starts = [{ pt: [from.x, from.y], name: 'where you are', kind: 'here' }];
-    else if (o.start === 'pickup' && m.pickup) starts = [{ pt: m.pickup, name: 'the pickup area', kind: 'pickup' }];
-    else if (/^door:\d+$/.test(o.start) && m.doors[+o.start.slice(5)]) { const k = +o.start.slice(5); starts = [{ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door' }]; }
-    else starts = m.doors.length ? m.doors.map((p, k) => ({ pt: p, name: 'the ' + doorNames[k].toLowerCase(), kind: 'door' })) : [{ pt: m.pickup, name: 'the pickup area', kind: 'pickup' }];
-    if (o.end === 'pickup' && m.pickup) ends = [{ pt: m.pickup, name: 'the pickup area', kind: 'pickup' }];
-    else if (/^check:\d+$/.test(o.end) && checks[+o.end.slice(6)]) { const k = +o.end.slice(6); ends = [{ pt: checks[k], name: 'the ' + checkNames[k].toLowerCase(), kind: 'checkout' }]; }
-    else ends = checks.length ? checks.map((p, k) => ({ pt: p, name: 'the ' + checkNames[k].toLowerCase(), kind: 'checkout' })) : [{ pt: null, name: '', kind: 'back' }];
+    else if (/^door:\d+$/.test(o.start) && m.doors[+o.start.slice(5)]) starts = [doorEnd(+o.start.slice(5))];
+    else starts = m.doors.map((p, k) => doorEnd(k));
+    // the walk ends at a door: back out the one you came in (checkout is on the way), another you pick, or the nearest one from where you are
+    if (/^door:\d+$/.test(o.end) && m.doors[+o.end.slice(5)]) ends = [doorEnd(+o.end.slice(5))];
+    else if (from) ends = m.doors.map((p, k) => doorEnd(k));
+    else ends = [{ pt: null, name: '', kind: 'back' }];
     const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length;
-    const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1])), ...m.doors.map(p => snapCell(G, p[0], p[1]))];
+    const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1]))];
     const D = cells.map(() => new Float64Array(cells.length));
     for (let i = 0; i < cells.length; i++) {
       o.busy = `Measuring walking distances (${i + 1} of ${cells.length})`; renderBusy(); if (i % 3 === 0) await tick();
@@ -2073,12 +2055,7 @@ async function findRoute({ from = null } = {}) {
     }
     for (let i = 0; i < cells.length; i++) for (let j = 0; j < i; j++) { const v = Math.min(D[i][j], D[j][i]); D[i][j] = D[j][i] = v; }
     o.busy = 'Finding the shortest order'; renderBusy(); await tick();
-    // after the last stop: out the door you came in, or the nearest door
-    const exitOf = (si, ei) => {
-      if (starts[si].kind === 'door') { const k = m.doors.indexOf(starts[si].pt); return k >= 0 ? { cost: D[ei][X0 + k], door: k } : { cost: 0, door: -1 }; }
-      let bk = -1, bc = 0; m.doors.forEach((_, k) => { if (bk < 0 || D[ei][X0 + k] < bc) { bk = k; bc = D[ei][X0 + k]; } });
-      return { cost: bk < 0 ? 0 : bc, door: bk };
-    };
+    const exitOf = () => ({ cost: 0, door: -1 });   // every end is a door now, so there is no walk after it
     const rank = stops.map(stopRank), ranked = rank.some(r => r !== rank[0]);
     const solve = rk => {
       let best = null;
@@ -2111,7 +2088,7 @@ async function findRoute({ from = null } = {}) {
     o.result = {
       stops: [...keep, ...best.seq.map(k => stops[k])], startName: st0.name, endName: en.kind === 'back' ? (st0.kind === 'door' ? st0.name : 'a door') : en.name,
       total: best.total, free: free.total, app, paths, unplaced: placed.filter(p => p.cell < 0), unreachable: unreachable.length, from: !!from,
-      startPt: st0.kind === 'here' ? null : st0.pt, endPt: en.pt || null, exitPt: best.exit.door >= 0 ? m.doors[best.exit.door] : null,
+      startPt: st0.kind === 'here' ? null : st0.pt, endPt: en.pt || (st0.kind === 'door' ? st0.pt : null), exitPt: best.exit.door >= 0 ? m.doors[best.exit.door] : null,
       check: { D: D.map(r => Array.from(r, v => Math.round(v * 10) / 10)), n, starts: starts.length, ends: realEnds.length, si: best.si, ei: best.ei, seq: best.seq, rank },
     };
     o.busy = ''; o.note = ''; o.open = null;
@@ -2252,7 +2229,7 @@ function panelShop() {
       pick('Read a different order', 'btn alt small'), sampleOrder));
   out.push(fix);
   // route options
-  const doorNames = sideNames(m.doors, 'door'), checks = m.checkouts.map(rr => [(rr[0] + rr[2]) / 2, (rr[1] + rr[3]) / 2]), checkNames = sideNames(checks, 'self-checkout');
+  const doorNames = sideNames(m.doors, 'door');
   const changed = () => { saveOrder(); if (o.result) reroute(); else renderPanel(); };
   const chip = (on, text, f) => el('button', { cls: 'chip', 'aria-pressed': String(on), text, on: { click: f } });
   const nCold = o.items.filter(it => it.cold).length;
@@ -2261,13 +2238,11 @@ function panelShop() {
       el('input', { type: 'checkbox', role: 'switch', checked: o.cold ? true : undefined, on: { change: e => { o.cold = e.target.checked; changed(); } } })),
     el('h3', { text: 'Start at' }),
     el('div', { cls: 'chips' }, chip(o.start === 'auto', m.doors.length > 1 ? 'Best door' : doorNames[0] || 'Door', () => { o.start = 'auto'; changed(); }),
-      ...(m.doors.length > 1 ? m.doors.map((_, k) => chip(o.start === 'door:' + k, doorNames[k], () => { o.start = 'door:' + k; changed(); })) : []),
-      m.pickup ? chip(o.start === 'pickup', 'Pickup area', () => { o.start = 'pickup'; changed(); }) : null),
-    el('h3', { text: 'End at' }),
-    el('div', { cls: 'chips' }, checks.length ? chip(o.end === 'auto', checks.length > 1 ? 'Best self-checkout' : checkNames[0], () => { o.end = 'auto'; changed(); }) : chip(o.end === 'auto', 'Back to the door', () => { o.end = 'auto'; changed(); }),
-      ...(checks.length > 1 ? checks.map((_, k) => chip(o.end === 'check:' + k, checkNames[k], () => { o.end = 'check:' + k; changed(); })) : []),
-      m.pickup ? chip(o.end === 'pickup', 'Pickup area', () => { o.end = 'pickup'; changed(); }) : null),
-    el('p', { cls: 'note', text: 'Ending at a self-checkout counts the walk out to the door, so the start and end are picked together.' }));
+      ...(m.doors.length > 1 ? m.doors.map((_, k) => chip(o.start === 'door:' + k, doorNames[k], () => { o.start = 'door:' + k; changed(); })) : [])),
+    m.doors.length > 1 ? el('h3', { text: 'End at' }) : null,
+    m.doors.length > 1 ? el('div', { cls: 'chips' }, chip(!/^door:\d+$/.test(o.end), 'The door I came in', () => { o.end = 'auto'; changed(); }),
+      ...m.doors.map((_, k) => chip(o.end === 'door:' + k, doorNames[k], () => { o.end = 'door:' + k; changed(); }))) : null,
+    el('p', { cls: 'note', text: 'Routes end at a door. Checkout is on the way out, so it counts in the walk.' }));
   out.push(opts);
   if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
   if (!r) out.push(el('button', { cls: 'btn go big wide', text: 'Find the route', on: { click: () => findRoute() } }));
@@ -2293,262 +2268,282 @@ function renderProgress() {
   if (ph) ph.textContent = b.phase;
 }
 
+// ---------- map setup: one step per screen ----------
+// On a phone the map fills the screen and each step sits in a short deck under it: a line of what to do, the step's
+// own buttons, and a Back / Next bar that never scrolls away. Lists and rarely used tools open on demand.
+const STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['doors', 'Doors'], ['sections', 'Sections'], ['displays', 'Displays'], ['save', 'Finish']];
+function deckHead(title, status, help) {
+  const k = STEPS.findIndex(s => s[0] === state.step);
+  return el('div', { cls: 'deckhead' },
+    el('div', { cls: 'grow' }, el('span', { cls: 'stepof', text: `Step ${k + 1} of ${STEPS.length}` }), el('h2', { text: title })),
+    status ? el('span', { cls: 'deckstat', text: status }) : null,
+    help ? el('button', { cls: 'helpq', 'aria-label': 'Help with this step', text: '?', on: { click: () => openHelp(help) } }) : null);
+}
+function deckFoot(next, opts = {}) {
+  const k = STEPS.findIndex(s => s[0] === state.step), prev = STEPS[k - 1], nx = STEPS[k + 1];
+  return el('div', { cls: 'deckfoot' },
+    prev ? el('button', { cls: 'btn alt', 'aria-label': 'Back to ' + prev[1], text: '←', on: { click: () => go(prev[0]) } }) : el('button', { cls: 'btn alt', text: 'Maps', on: { click: () => { flushSave(); state.editing = false; setTab('maps'); } } }),
+    next || (nx ? el('button', { cls: 'btn go grow', text: (opts.label || 'Looks good, next') + ': ' + nx[1] + ' →', disabled: opts.disabled ? true : undefined, on: { click: () => go(nx[0]) } }) : null));
+}
+const more = (label, ...kids) => el('details', { cls: 'more' }, el('summary', { text: label }), el('div', { cls: 'morebody' }, ...kids.filter(Boolean)));
+const shotPicker = (text, cls = 'btn') => el('label', { cls: cls + ' file' }, text, el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Choose screenshots', on: { change: e => { addShots([...e.target.files]); e.target.value = ''; } } }));
+
 function panelMap() {
-  const out = [el('h2', { text: state.map ? 'Store map' : 'Build a store map' })];
-  if (state.build && state.build.running) {
-    out.push(el('div', { cls: 'card' }, el('b', { id: 'buildPhase', text: state.build.phase || 'Starting' }), el('div', { cls: 'bar' }, el('i', { id: 'buildBar', style: `width:${state.build.pct}%` })),
-      el('p', { cls: 'note', text: 'Your screenshots are read right here on this device. Only the finished map and your marks get saved. Eight screenshots take about a minute on a laptop and a few minutes on a phone, so keep this screen open.' })));
+  const b = state.build;
+  if (b && b.running) return [deckHead('Building the map', '', 'setup'),
+    el('div', { cls: 'bar' }, el('i', { id: 'buildBar', style: `width:${b.pct}%` })), el('b', { id: 'buildPhase', text: b.phase || 'Starting' }),
+    el('p', { cls: 'note', text: 'Reading your screenshots on this phone. It takes a minute or two; keep this screen open.' })];
+  const out = [deckHead('Screenshots', state.shots.length ? `${state.shots.length} added` : '', 'mapshots')];
+  if (b && b.error) out.push(el('div', { cls: 'card warn' }, el('b', { text: "The map didn't build" }), el('p', { text: b.error })));
+  const built = state.map && b && b.done;
+  if (built) {
+    out.push(el('p', { cls: 'facts' }, el('b', { text: `${b.placed} of ${b.total}` }), ' screenshots lined up · ', el('b', { text: String(b.codes) }), ' aisle codes · ', el('b', { text: String(state.marks.review.length) }), ' to place by hand'));
+    if (b.cuts && b.cuts.length && !b.cutsOk) {
+      const where = [...new Set(b.cuts.map(c => c.where))], said = where.length > 1 ? where.slice(0, -1).join(', ') + ' and ' + where[where.length - 1] : where[0];
+      out.push(el('div', { cls: 'card warn' },
+        el('p', {}, el('b', { text: `Part of the store may be missing at the ${said}` }), ' (outlined in red). If your screenshots cover the whole store, tap Looks good.'),
+        el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Show me', on: { click: () => { const r = b.cuts[0].r; centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, Math.max(0.25, Math.min(0.6, state.view.s))); } } }),
+          shotPicker('Add a screenshot', 'btn alt small'))));
+    }
+    if (state.shots.length > b.total) out.push(el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: `${state.shots.length - b.total} new screenshot${state.shots.length - b.total === 1 ? '' : 's'} added.` }),
+      el('button', { cls: 'btn small', text: 'Build again', on: { click: () => hasMarks() ? confirmRebuild() : buildMap() } })));
+    const notes = [];
+    if (b.unplaced.length) notes.push(`Left out: screenshot ${b.unplaced.join(', ')}. It shared too few aisle labels with the others. A zoomed-out overview is meant to be left out; for a zoomed-in shot, retake it with more overlap.`);
+    if (b.flagged.length) notes.push(`Check screenshot ${b.flagged.join(', ')}: its overlap doesn't match its neighbours perfectly.`);
+    if (b.pinned) notes.push(`The blue item pin was painted out of ${b.pinned} screenshot${b.pinned === 1 ? '' : 's'}.`);
+    if (b.buttons) notes.push(`${b.buttons} leftover zoom button${b.buttons === 1 ? ' was' : 's were'} painted out.`);
+    out.push(more('Details, or start over', ...notes.map(t => el('p', { cls: 'note', text: t })),
+      el('p', { cls: 'note', text: 'To start over, choose a new set of screenshots and build again. Your marks on this map start over too.' }), shotPicker('Choose new screenshots', 'btn alt')));
+    out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Looks good, next: Codes \u2192', on: { click: () => { b.cutsOk = true; go('codes'); } } })));
     return out;
   }
-  if (state.build && state.build.error) out.push(el('div', { cls: 'card' }, el('b', { text: 'The map did not build' }), el('p', { text: state.build.error })));
-  if (state.map && state.build && state.build.done) {
-    const b = state.build;
-    out.push(el('div', { cls: 'stat' },
-      el('div', {}, el('b', { text: `${b.placed}/${b.total}` }), el('span', { text: 'screenshots lined up' })),
-      el('div', {}, el('b', { text: String(b.codes) }), el('span', { text: 'aisle codes placed' })),
-      el('div', {}, el('b', { text: String(state.marks.review.length) }), el('span', { text: 'codes to place by hand' }))));
-    if (b.cuts && b.cuts.length) {
-      const where = [...new Set(b.cuts.map(c => c.where))], said = where.length > 1 ? where.slice(0, -1).join(', ') + ' and ' + where[where.length - 1] : where[0];
-      out.push(el('div', { cls: 'card warn' }, el('b', { text: `Part of the store is missing at the ${said}` }),
-        el('p', { text: 'The floor runs off the edge of your screenshots there (outlined in red). Add a screenshot of that part, with some white space past the outer wall, then build again.' }),
-        el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Show me', on: { click: () => { const r = b.cuts[0].r; centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, Math.max(0.25, Math.min(0.6, state.view.s))); } } }))));
-    } else if (b.cuts) out.push(el('p', { cls: 'note', text: 'The outer walls are all inside your screenshots.' }));
-    if (b.unplaced.length) out.push(el('p', { text: `Left out: screenshot ${b.unplaced.join(', ')}. It shared too few aisle labels with the others. A zoomed-out overview is expected to be left out; for a zoomed-in shot, retake it with more overlap.` }));
-    if (b.flagged.length) out.push(el('p', { text: `Check screenshot ${b.flagged.join(', ')}: its overlap doesn't match its neighbours perfectly.` }));
-    if (b.pinned) out.push(el('p', { cls: 'note', text: `The blue item pin was painted out of ${b.pinned} screenshot${b.pinned === 1 ? '' : 's'}.` }));
-    if (b.buttons) out.push(el('p', { cls: 'note', text: `${b.buttons} leftover zoom button${b.buttons === 1 ? ' was' : 's were'} painted out.` }));
-    out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Next: review codes', on: { click: () => go('codes') } })));
-  } else if (state.map) {
-    out.push(el('p', { text: `${state.marks.codes.length} aisle codes on this map.` }), el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Review codes', on: { click: () => go('codes') } })));
+  if (state.map) {
+    out.push(el('p', { cls: 'facts' }, el('b', { text: String(state.marks.codes.length) }), ' aisle codes on this map.'),
+      more('Rebuild from new screenshots', el('p', { cls: 'note', text: 'Your marks on this map start over.' }), shotPicker('Choose screenshots', 'btn alt')));
+    if (state.shots.length) out.push(el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: `${state.shots.length} screenshots ready.` }), el('button', { cls: 'btn small', text: 'Build again', on: { click: () => hasMarks() ? confirmRebuild() : buildMap() } })));
+    out.push(deckFoot());
+    return out;
   }
-  out.push(el('h3', { text: state.map ? 'Start over from screenshots' : 'Screenshots' }),
-    el('p', { text: 'In the Walmart app, open the store map and zoom in until the aisle labels are readable. Keep that zoom for every shot, overlap each shot with the last so they share some labels, and get a little white space past the outer walls along the edges.' }));
-  const pick = el('label', { cls: 'btn file' }, 'Choose screenshots', el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Choose screenshots', on: { change: e => { addShots([...e.target.files]); e.target.value = ''; } } }));
-  out.push(el('div', { cls: 'row' }, pick, state.shots.length ? el('button', { cls: 'btn alt', text: 'Clear', on: { click: () => { state.shots = []; renderPanel(); } } }) : null));
-  if (state.shots.length) {
-    const grid = el('div', { cls: 'shots' });
-    state.shots.forEach((s, k) => grid.append(el('img', { src: s.thumb, alt: `Screenshot ${k + 1}`, cls: s.bad ? 'bad' : '' })));
-    out.push(el('p', { text: `${state.shots.length} screenshot${state.shots.length > 1 ? 's' : ''} added. You can add more and build again.` }), grid);
-    const s0 = state.shots[0], c = state.crop, autoOk = c.auto && s0.auto;
-    const b0 = bandRect(s0), pct = (v, of) => (v / of * 100).toFixed(2) + '%';
-    const crop = el('div', { cls: 'crop' }, el('img', { src: s0.thumb, alt: 'First screenshot' }),
-      el('div', { cls: 'band', style: `left:${pct(b0.x, s0.w)};top:${pct(b0.y, s0.h)};width:${pct(b0.w, s0.w)};height:${pct(b0.h, s0.h)}` }),
-      ...maskRects(s0).map(m => el('div', { cls: 'mask', style: `left:${pct(b0.x + m.x0, s0.w)};top:${pct(b0.y + m.y0, s0.h)};width:${pct(m.x1 - m.x0, s0.w)};height:${pct(m.y1 - m.y0, s0.h)}` })));
-    const slider = (label, key, min, max) => el('label', { cls: 'sl' }, `${label}: ${(c[key] * 100).toFixed(1)}%`,
-      el('input', { type: 'range', min, max, step: 0.1, value: (c[key] * 100).toFixed(1), on: { input: e => { c[key] = +e.target.value / 100; renderPanel(); } } }));
-    const note = autoOk ? 'Found from what moves between your screenshots: the red box is the map, dark boxes cover buttons that sit on top of it.'
-      : c.auto ? 'Add at least two screenshots from the same phone to find the map area automatically. Until then the box below is used.'
-      : 'Set by hand. The red band is the map; the dark box covers the zoom buttons.';
-    out.push(el('details', { open: !autoOk && state.shots.length > 1 ? true : undefined }, el('summary', { text: 'Map area in each screenshot' }),
-      el('div', { cls: 'row', style: 'align-items:flex-start;margin-top:8px' }, crop,
-        el('div', { style: 'flex:1;display:flex;flex-direction:column;gap:8px' },
-          el('p', { cls: 'note', text: note }),
-          el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: !c.auto, on: { change: e => { c.auto = !e.target.checked; renderPanel(); } } }), 'Set it by hand'),
-          ...(autoOk ? [] : [slider('Map starts', 'top', 3, 50), slider('Map ends', 'bottom', 50, 99),
-            el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: c.maskOn, on: { change: e => { c.maskOn = e.target.checked; renderPanel(); } } }), 'Cover the zoom buttons')])))));
-    out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: state.map ? 'Build again' : 'Build the map', on: { click: () => hasMarks() ? confirmRebuild() : buildMap() } })));
+  if (!state.shots.length) {
+    out.push(el('p', { text: 'Screenshot the store map in the Walmart app, zoomed in so the aisle labels are easy to read. Work across in rows, overlapping each shot by about a third.' }),
+      deckFoot(el('div', { cls: 'grow row' }, shotPicker('Choose screenshots', 'btn go grow'), el('button', { cls: 'btn alt', text: 'How?', on: { click: () => openHelp('mapshots') } }))));
+    return out;
   }
-  out.push(el('button', { cls: 'linkbtn', text: 'How to take the map screenshots', on: { click: () => openHelp('mapshots') } }));
+  const strip = el('div', { cls: 'thumbs' }, ...state.shots.map((s, k) => el('img', { src: s.thumb, alt: `Screenshot ${k + 1}`, cls: s.bad ? 'bad' : '' })));
+  out.push(strip, el('div', { cls: 'row' }, shotPicker('Add more', 'btn alt small'), el('button', { cls: 'btn alt small', text: 'Clear', on: { click: () => { state.shots = []; renderPanel(); } } })));
+  out.push(more('Map area in each screenshot', ...cropTools()));
+  out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Build the map', on: { click: () => buildMap() } })));
   return out;
+}
+function cropTools() {
+  const s0 = state.shots[0], c = state.crop, autoOk = c.auto && s0.auto;
+  const b0 = bandRect(s0), pct = (v, of) => (v / of * 100).toFixed(2) + '%';
+  const crop = el('div', { cls: 'crop' }, el('img', { src: s0.thumb, alt: 'First screenshot' }),
+    el('div', { cls: 'band', style: `left:${pct(b0.x, s0.w)};top:${pct(b0.y, s0.h)};width:${pct(b0.w, s0.w)};height:${pct(b0.h, s0.h)}` }),
+    ...maskRects(s0).map(m => el('div', { cls: 'mask', style: `left:${pct(b0.x + m.x0, s0.w)};top:${pct(b0.y + m.y0, s0.h)};width:${pct(m.x1 - m.x0, s0.w)};height:${pct(m.y1 - m.y0, s0.h)}` })));
+  const slider = (label, key, min, max) => el('label', { cls: 'sl' }, `${label}: ${(c[key] * 100).toFixed(1)}%`,
+    el('input', { type: 'range', min, max, step: 0.1, value: (c[key] * 100).toFixed(1), on: { input: e => { c[key] = +e.target.value / 100; renderPanel(); } } }));
+  const note = autoOk ? 'Found from what moves between your screenshots: the red box is the map, dark boxes cover buttons that sit on top of it.'
+    : c.auto ? 'Add at least two screenshots from the same phone to find the map area automatically. Until then the box below is used.'
+    : 'Set by hand. The red band is the map; the dark box covers the zoom buttons.';
+  return [el('div', { cls: 'row', style: 'align-items:flex-start' }, crop,
+    el('div', { style: 'flex:1;display:flex;flex-direction:column;gap:8px;min-width:150px' },
+      el('p', { cls: 'note', text: note }),
+      el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: !c.auto, on: { change: e => { c.auto = !e.target.checked; renderPanel(); } } }), 'Set it by hand'),
+      ...(autoOk ? [] : [slider('Map starts', 'top', 3, 50), slider('Map ends', 'bottom', 50, 99),
+        el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: c.maskOn, on: { change: e => { c.maskOn = e.target.checked; renderPanel(); } } }), 'Cover the zoom buttons')])))];
 }
 
 function panelCodes() {
   const m = state.marks, partly = m.codes.filter(r => r.st === 'p');
-  const out = [el('h2', { text: 'Aisle codes' }),
-    el('div', { cls: 'stat' },
-      el('div', {}, el('b', { text: String(m.codes.length) }), el('span', { text: 'on the map' })),
-      el('div', {}, el('b', { text: String(m.review.length) }), el('span', { text: 'to place' })),
-      el('div', {}, el('b', { text: String(partly.length) }), el('span', { text: 'to confirm' }))),
-    el('p', { cls: 'note', text: 'Red dots were read from the map, amber ones were only partly read, blue ones you placed. The map labels only odd numbers: an even code is the back of the shelf one lower, so J4 is the back of J3.' })];
-  const find = el('input', { type: 'text', placeholder: 'Find a code, like A13', 'aria-label': 'Find a code', autocapitalize: 'characters' });
-  const doFind = () => { const c = find.value.trim().toUpperCase(), r = codeOf(c); if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
-  find.addEventListener('keydown', e => { if (e.key === 'Enter') doFind(); });
-  out.push(el('div', { cls: 'row' }, find, el('button', { cls: 'btn alt', text: 'Find', on: { click: doFind } })));
+  const out = [deckHead('Aisle codes', `${m.codes.length} on the map`, 'setup')];
   const sc = state.sel.code && codeOf(state.sel.code);
   if (sc) {
-    const nameIn = el('input', { type: 'text', value: sc.c, 'aria-label': 'Rename code', autocapitalize: 'characters' });
-    out.push(el('div', { cls: 'card' }, el('div', { cls: 'row' }, el('b', { text: sc.c, style: 'font-size:20px' }), el('span', { cls: 'tag', text: STATUS[sc.st] || sc.st })),
+    const nameIn = el('input', { type: 'text', value: sc.c, 'aria-label': 'Rename code', autocapitalize: 'characters', size: 5 });
+    out.push(el('div', { cls: 'card tight' },
+      el('div', { cls: 'row' }, el('b', { text: sc.c, style: 'font-size:20px' }), el('span', { cls: 'tag', text: STATUS[sc.st] || sc.st }), el('span', { cls: 'grow' }),
+        el('button', { cls: 'btn alt small', 'aria-label': 'Close', text: '×', on: { click: () => { state.sel.code = null; renderPanel(); draw(); } } })),
       el('div', { cls: 'row' },
-        sc.st === 'p' ? el('button', { cls: 'btn', text: 'Looks right', on: { click: () => { pushUndo(); sc.st = 'u'; afterChange(); } } }) : null,
-        el('button', { cls: 'btn alt', text: 'Move', on: { click: () => setMode('place', { place: sc.c, queue: false }) } }),
-        el('button', { cls: 'btn danger', text: 'Delete', on: { click: () => { pushUndo(); m.codes = m.codes.filter(r => r !== sc); state.sel.code = null; afterChange(); } } })),
-      el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn alt', text: 'Rename', on: { click: () => {
+        sc.st === 'p' ? el('button', { cls: 'btn small', text: 'Looks right', on: { click: () => { pushUndo(); sc.st = 'u'; const nx = m.codes.find(r => r.st === 'p'); state.sel.code = nx ? nx.c : null; if (nx) centerOn(nx.x, nx.y, Math.max(state.view.s, 0.9)); afterChange(); } } }) : null,
+        el('button', { cls: 'btn alt small', text: 'Move', on: { click: () => setMode('place', { place: sc.c, queue: false }) } }),
+        el('button', { cls: 'btn danger small', text: 'Delete', on: { click: () => { pushUndo(); m.codes = m.codes.filter(r => r !== sc); state.sel.code = null; afterChange(); } } })),
+      more('Rename', el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn alt small', text: 'Rename', on: { click: () => {
         const v = nameIn.value.trim().toUpperCase();
         if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
         if (v !== sc.c && codeOf(v)) { flash(`${v} is already on the map`); return; }
         pushUndo(); sc.c = v; m.review = m.review.filter(x => x !== v); state.sel.code = v; afterChange();
-      } } }))));
+      } } })))));
   }
+  if (m.review.length || partly.length) out.push(
+    el('p', {}, m.review.length ? el('b', { text: `${m.review.length} to place` }) : null, m.review.length && partly.length ? ', ' : '', partly.length ? el('b', { text: `${partly.length} to check` }) : null,
+      m.review.length ? '. The reader missed these: tap Place, then the label on the map. Skip any you never shop.' : '. Only part of these labels was read: check each dot sits on its label.'),
+    el('div', { cls: 'row' },
+      m.review.length ? el('button', { cls: 'btn' + (state.mode === 'place' ? ' on' : ''), text: state.mode === 'place' ? `Placing ${state.sel.place || ''}` : `Place ${m.review[0]}`, on: { click: () => setMode('place', { place: m.review[0], queue: true }) } }) : null,
+      partly.length ? el('button', { cls: 'btn alt', text: `Check ${partly[0].c}`, on: { click: () => { const r = partly[0]; state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }) : null));
+  if (!m.review.length && !partly.length && !sc) out.push(el('p', { text: 'Every code the reader found is on the map. Red dots were read, blue ones you placed. Tap a dot to move or rename it.' }));
+  const find = el('input', { type: 'text', placeholder: 'Like A13', 'aria-label': 'Find a code', autocapitalize: 'characters', size: 8 });
+  const doFind = () => { const c = find.value.trim().toUpperCase(), r = codeOf(c); if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
+  find.addEventListener('keydown', e => { if (e.key === 'Enter') doFind(); });
+  const addIn = el('input', { type: 'text', placeholder: 'Like Y11', 'aria-label': 'New code', autocapitalize: 'characters', size: 8 });
+  const lists = [];
   if (m.review.length) {
-    out.push(el('h3', { text: 'To place' }), el('p', { cls: 'note', text: 'The reader missed these. Tap one, then tap its label on the map. Skip any you never shop.' }),
-      el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Place them in order', on: { click: () => setMode('place', { place: m.review[0], queue: true }) } })));
     const list = el('div', { cls: 'chips' });
     for (const c of m.review) list.append(el('button', { cls: 'chip', 'aria-pressed': String(state.sel.place === c), text: c, on: { click: () => setMode('place', { place: c, queue: false }) } }));
     list.append(el('button', { cls: 'chip', text: 'Clear this list', on: { click: () => { pushUndo(); m.review = []; afterChange(); } } }));
-    out.push(list);
+    lists.push(el('b', { text: 'To place' }), list);
   }
   if (partly.length) {
     const list = el('div', { cls: 'chips' });
     for (const r of partly) list.append(el('button', { cls: 'chip', text: r.c, on: { click: () => { state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }));
-    out.push(el('h3', { text: 'To confirm' }), el('p', { cls: 'note', text: 'Only part of these labels was read. Check that the dot sits on the right label.' }), list);
+    lists.push(el('b', { text: 'To check' }), list);
   }
-  const addIn = el('input', { type: 'text', placeholder: 'Code, like Y11', 'aria-label': 'New code', autocapitalize: 'characters' });
-  out.push(el('details', {}, el('summary', { text: 'Add a code that is not listed' }),
-    el('div', { cls: 'row', style: 'margin-top:8px' }, addIn, el('button', { cls: 'btn alt', text: 'Tap to place', on: { click: () => {
+  out.push(more('Find, add or list codes',
+    el('div', { cls: 'row' }, find, el('button', { cls: 'btn alt small', text: 'Find', on: { click: doFind } })),
+    el('div', { cls: 'row' }, addIn, el('button', { cls: 'btn alt small', text: 'Add and place', on: { click: () => {
       const v = addIn.value.trim().toUpperCase();
       if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
       setMode('place', { place: v, queue: false });
-    } } }))));
-  out.push(el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: state.showCodes, on: { change: e => { state.showCodes = e.target.checked; draw(); } } }), 'Show code dots'));
-  out.push(nextBtn('doors', 'Next: doors'));
+    } } })),
+    ...lists,
+    el('p', { cls: 'note', text: 'The map labels only odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3.' }),
+    el('label', { cls: 'row', style: 'font-size:14px' }, el('input', { type: 'checkbox', checked: state.showCodes, on: { change: e => { state.showCodes = e.target.checked; draw(); } } }), 'Show code dots')));
+  out.push(deckFoot(null, { label: m.review.length || partly.length ? 'Next' : 'Looks good, next' }));
   return out;
 }
 
 function panelDoors() {
-  const m = state.marks;
-  const out = [el('h2', { text: 'Doors and self-checkout' }),
-    el('p', { text: 'Routes can start at any door you mark, so mark every entrance you might park by.' }),
-    el('div', { cls: 'row' }, el('button', { cls: 'btn' + (state.mode === 'door' ? ' on' : ''), text: state.mode === 'door' ? 'Done marking doors' : 'Mark doors', on: { click: () => setMode(state.mode === 'door' ? 'pan' : 'door') } }))];
-  if (m.doors.length) {
-    const list = el('ul', { cls: 'list' });
-    m.doors.forEach(([x, y], i) => list.append(el('li', {}, el('span', { cls: 'grow', text: `Door ${i + 1}` }),
-      el('button', { cls: 'btn alt', text: 'Show', on: { click: () => centerOn(x, y, Math.max(state.view.s, 0.6)) } }),
-      el('button', { cls: 'btn danger', text: 'Remove', on: { click: () => { pushUndo(); m.doors.splice(i, 1); afterChange(); } } }))));
-    out.push(list);
-  } else out.push(el('p', { cls: 'note', text: 'No doors yet. The door icons on the map are the entrances.' }));
-  out.push(el('h3', { text: 'Pickup area (optional)' }), el('p', { text: 'Where you grab carts and drop off finished orders. Routes can start or end there.' }),
-    el('div', { cls: 'row' }, el('button', { cls: 'btn' + (state.mode === 'pickup' ? ' on' : ''), text: m.pickup ? 'Move the pickup area' : 'Mark the pickup area', on: { click: () => setMode(state.mode === 'pickup' ? 'pan' : 'pickup') } }),
-      m.pickup ? el('button', { cls: 'btn alt', text: 'Show', on: { click: () => centerOn(m.pickup[0], m.pickup[1], Math.max(state.view.s, 0.6)) } }) : null,
-      m.pickup ? el('button', { cls: 'btn danger', text: 'Remove', on: { click: () => { pushUndo(); m.pickup = null; afterChange(); } } }) : null));
-  out.push(el('h3', { text: 'Self-checkout' }), el('p', { text: 'Routes can end at whichever self-checkout is closest. Drag a box over each self-checkout area; a store can have several.' }),
-    el('div', { cls: 'row' },
-      el('button', { cls: 'btn' + (state.mode === 'box' ? ' on' : ''), text: state.mode === 'box' ? 'Done drawing' : (m.checkouts.length ? 'Draw another box' : 'Draw a box'), on: { click: () => setMode(state.mode === 'box' ? 'pan' : 'box') } })));
-  if (m.checkouts.length) {
-    const list = el('ul', { cls: 'list' });
-    m.checkouts.forEach((co, i) => list.append(el('li', {}, el('span', { cls: 'grow', text: `Self-checkout ${i + 1}` }),
-      el('button', { cls: 'btn alt', text: 'Show', on: { click: () => { const box = viewer.getBoundingClientRect(), s = Math.min(1.2, 0.6 * Math.min(box.width / Math.max(1, co[2] - co[0]), box.height / Math.max(1, co[3] - co[1]))); centerOn((co[0] + co[2]) / 2, (co[1] + co[3]) / 2, s); } } }),
-      el('button', { cls: 'btn danger', text: 'Remove', on: { click: () => { pushUndo(); m.checkouts.splice(i, 1); afterChange(); } } }))));
-    out.push(list);
-  } else out.push(el('p', { cls: 'note', text: 'Not marked yet.' }));
-  out.push(nextBtn('sections', 'Next: sections'));
+  const m = state.marks, n = m.doors.length;
+  const out = [deckHead('Doors', n ? `${n} marked` : '', 'setup'),
+    el('p', { text: 'Tap each entrance on the map, every one you might walk in through. Routes start and end at these doors. Tap a door again to remove it.' })];
+  if (n) out.push(el('div', { cls: 'chips' }, ...m.doors.map(([x, y], i) => el('button', { cls: 'chip', text: `Door ${i + 1}`, on: { click: () => centerOn(x, y, Math.max(state.view.s, 0.6)) } }))));
+  else out.push(el('p', { cls: 'note bad', text: 'No doors yet. The door icons along the store front are the entrances.' }));
+  if (state.mode !== 'door') out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Mark doors', on: { click: () => setMode('door') } })));
+  out.push(deckFoot(null, { label: n ? 'Looks good, next' : 'Next' }));
   return out;
 }
 
+function sectionRuns() { return state.marks.blocks.filter(b => b.axis === 'h' || b.axis === 'v'); }
+function showBlock(b) {
+  state.sel.block = b.id; state.sel.shown = b.id;
+  const r = blockRect(b); if (!r) return;
+  const box = viewer.getBoundingClientRect(), sc = Math.min(0.6, 0.75 * Math.min(box.width / Math.max(40, r[2] - r[0]), box.height / Math.max(40, r[3] - r[1])));
+  centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, sc);
+}
 function panelSections() {
   const m = state.marks;
   if (state.map && m.codes.length && (m.blocksV !== 2 || m.blocksSig !== blockSig(m.codes))) {   // codes placed or moved since grouping
     try { const r = regroup(); if (r.had) state.regrouped = state.regrouped || r; scheduleSave(); } catch (e) { /* keep the old groups */ }
   }
-  const runs = m.blocks.filter(b => b.axis === 'h' || b.axis === 'v'), small = m.blocks.filter(b => !(b.axis === 'h' || b.axis === 'v'));
+  const runs = sectionRuns(), small = m.blocks.filter(b => !(b.axis === 'h' || b.axis === 'v'));
   const answered = runs.filter(b => b.start).length;
-  const out = [el('h2', { text: 'Where section 1 starts' }),
-    el('p', { text: 'Each group is shelves side by side that run the same way, so one answer covers the group. Show a group, then pick the end where section 1 is. Skip any you never shop.' }),
-    el('p', { cls: 'note', text: `${answered} of ${runs.length} groups answered. Left, right, top and bottom are as the map shows them on screen; a "1" marks each answer on every shelf.` })];
+  let cur = runs.find(b => b.id === state.sel.block) || runs.find(b => !b.start) || null;
+  if (cur && state.sel.shown !== cur.id) requestAnimationFrame(() => showBlock(cur));
+  const nextOpen = from => { const i = runs.indexOf(from); return [...runs.slice(i + 1), ...runs.slice(0, i)].find(b => !b.start && b !== from) || null; };
+  const goTo = b => { if (b) showBlock(b); else { state.sel.block = null; state.sel.shown = null; } renderPanel(); draw(); };
+  const out = [deckHead('Sections', `${answered} of ${runs.length} groups`, 'setup')];
   if (state.regrouped) {
     const r = state.regrouped, left = runs.filter(b => !b.start).length;
-    out.push(el('div', { cls: 'card' }, el('b', { text: 'Shelves are now grouped by which way they run' }),
-      el('p', { text: `${r.kept} group${r.kept === 1 ? '' : 's'} kept your earlier answer. ${left} still need${left === 1 ? 's' : ''} one, mostly because the old answer pointed across the shelves instead of along them.` }),
-      el('button', { cls: 'btn alt', text: 'Got it', on: { click: () => { state.regrouped = null; renderPanel(); } } })));
+    out.push(el('div', { cls: 'card tight' }, el('p', { text: `Shelves are now grouped by which way they run. ${r.kept} group${r.kept === 1 ? '' : 's'} kept your earlier answer; ${left} still need${left === 1 ? 's' : ''} one.` }),
+      el('button', { cls: 'btn alt small', text: 'Got it', on: { click: () => { state.regrouped = null; renderPanel(); } } })));
   }
-  const bulk = (axis, st) => { pushUndo(); let n = 0; for (const b of runs) if (!b.start && b.axis === axis) { b.start = st; n++; } flash(n ? `Set ${n} group${n === 1 ? '' : 's'}` : 'Nothing left to set'); afterChange(); };
-  if (runs.some(b => !b.start)) out.push(el('div', { cls: 'card' }, el('b', { text: 'Answer the rest at once' }),
-    el('p', { cls: 'note', text: "Sets every group you haven't answered yet. Then fix the few that differ." }),
-    el('div', { cls: 'row' }, el('span', { cls: 'grow', text: 'Left-right shelves' }),
-      el('button', { cls: 'chip', text: 'Left', on: { click: () => bulk('h', 'left') } }), el('button', { cls: 'chip', text: 'Right', on: { click: () => bulk('h', 'right') } })),
-    el('div', { cls: 'row' }, el('span', { cls: 'grow', text: 'Up-down shelves' }),
-      el('button', { cls: 'chip', text: 'Top', on: { click: () => bulk('v', 'top') } }), el('button', { cls: 'chip', text: 'Bottom', on: { click: () => bulk('v', 'bottom') } }))));
-  const item = b => {
-    const n = b.codes.length, name = n === 1 ? b.codes[0] : `${b.codes[0]} to ${b.codes[n - 1]}`;
-    const ends = b.axis === 'h' ? [['left', 'Left'], ['right', 'Right']] : b.axis === 'v' ? [['top', 'Top'], ['bottom', 'Bottom']] : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
-    const how = b.axis === 'h' ? 'run left to right' : b.axis === 'v' ? 'run up and down' : 'small or unclear';
-    const set = v => { pushUndo(); b.start = b.start === v ? null : v; state.sel.block = b.id; afterChange(); };
+  const ends = b => b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : [['top', 'Top end'], ['bottom', 'Bottom end']];
+  const set = (b, v) => { pushUndo(); const was = b.start; b.start = v; afterChange(); if (!was) goTo(nextOpen(b) || b); };
+  if (cur) {
+    const n = cur.codes.length, name = n === 1 ? cur.codes[0] : `${cur.codes[0]} to ${cur.codes[n - 1]}`;
     const turn = () => {
       pushUndo();
-      const to = b.axis === 'h' ? 'v' : 'h', first = b.codes[0];
-      m.turn = { ...(m.turn || {}) }; for (const c of b.codes) m.turn[c] = to;
+      const to = cur.axis === 'h' ? 'v' : 'h', first = cur.codes[0];
+      m.turn = { ...(m.turn || {}) }; for (const c of cur.codes) m.turn[c] = to;
       regroup();
-      const nb = m.blocks.find(x => x.codes.includes(first)); state.sel.block = nb ? nb.id : null;
+      const nb = m.blocks.find(x => x.codes.includes(first)); state.sel.block = nb ? nb.id : null; state.sel.shown = null;
       afterChange();
     };
-    return el('li', { 'aria-current': b.id === state.sel.block ? 'true' : undefined },
-      el('span', { cls: 'grow' }, el('b', { text: name }), el('span', { cls: 'note', text: ` · ${n} shel${n === 1 ? 'f' : 'ves'} · ${how}` })),
-      el('button', { cls: 'btn alt', text: 'Show', on: { click: () => {
-        state.sel.block = b.id; const r = blockRect(b); if (!r) return;
-        const box = viewer.getBoundingClientRect(), sc = Math.min(1.2, 0.8 * Math.min(box.width / Math.max(40, r[2] - r[0]), box.height / Math.max(40, r[3] - r[1])));
-        centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, sc); renderPanel();
-      } } }),
-      el('div', { cls: 'chips', style: 'width:100%' }, ...ends.map(([v, t]) => el('button', { cls: 'chip', 'aria-pressed': String(b.start === v), text: t, on: { click: () => set(v) } })),
-        b.axis === 'h' || b.axis === 'v' ? el('button', { cls: 'linkbtn', text: b.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }) : null,
-        ...((b.axis === 'x' && n <= 3) || n === 1 ? b.codes.map(c => el('button', { cls: 'linkbtn', text: `Draw the shelf for ${c}`, on: { click: () => {
-          state.sel.block = b.id; const r0 = blockRect(b);
-          if (r0) { const box = viewer.getBoundingClientRect(); centerOn((r0[0] + r0[2]) / 2, (r0[1] + r0[3]) / 2, Math.min(0.8, state.view.s * 1.5)); }
-          setMode('shelfbox', { fixCode: c });
-        } } })) : [])));
-  };
-  const list = el('ul', { cls: 'list' });
-  for (const b of runs) list.append(item(b));
-  out.push(list);
+    out.push(el('div', { cls: 'card tight current' },
+      el('p', {}, el('b', { text: name }), ` · ${n} shel${n === 1 ? 'f' : 'ves'} running ${cur.axis === 'h' ? 'left to right' : 'up and down'}${cur.start ? '' : ''}. Which end is section 1?`),
+      el('div', { cls: 'chips big' }, ...ends(cur).map(([v, t]) => el('button', { cls: 'chip', 'aria-pressed': String(cur.start === v), text: t, on: { click: () => set(cur, v) } }))),
+      el('div', { cls: 'links' },
+        el('button', { cls: 'linkbtn', text: 'Skip', on: { click: () => goTo(nextOpen(cur)) } }),
+        el('button', { cls: 'linkbtn', text: 'Answer the rest', on: { click: e => { const d = e.target.closest('.panel').querySelector('details.more'); if (d) { d.open = true; d.scrollIntoView({ block: 'nearest' }); } } } }),
+        el('button', { cls: 'linkbtn', text: cur.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }))));
+  } else out.push(el('p', { text: runs.length ? 'Every group has an answer. To change one, open More below and tap the group.' : 'No shelf groups found yet. Place more aisle codes first.' }));
+  const bulk = (axis, st) => { pushUndo(); let k = 0; for (const b of runs) if (!b.start && b.axis === axis) { b.start = st; k++; } flash(k ? `Set ${k} group${k === 1 ? '' : 's'}` : 'Nothing left to set'); state.sel.block = null; state.sel.shown = null; afterChange(); };
+  const tips = el('p', { cls: 'note', text: "Not sure? Look up an item from that shelf in the Walmart app: its section number and pin show which end is low. Left, right, top and bottom are as the map shows on screen." });
+  const extra = [tips];
+  if (runs.some(b => !b.start)) extra.push(el('b', { text: 'Answer all the rest at once' }),
+    el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Left-right shelves' }), el('button', { cls: 'chip', text: 'Left', on: { click: () => bulk('h', 'left') } }), el('button', { cls: 'chip', text: 'Right', on: { click: () => bulk('h', 'right') } })),
+    el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Up-down shelves' }), el('button', { cls: 'chip', text: 'Top', on: { click: () => bulk('v', 'top') } }), el('button', { cls: 'chip', text: 'Bottom', on: { click: () => bulk('v', 'bottom') } })));
+  const list = el('div', { cls: 'chips' }, ...runs.map(b => el('button', { cls: 'chip', 'aria-pressed': String(b === cur), on: { click: () => goTo(b) } },
+    b.codes.length === 1 ? b.codes[0] : `${b.codes[0]}–${b.codes[b.codes.length - 1]}`, el('span', { cls: 'tag', text: b.start ? b.start : '?' }))));
+  extra.push(el('b', { text: 'All groups' }), list);
   if (small.length) {
     const sl = el('ul', { cls: 'list' });
-    for (const b of small) sl.append(item(b));
-    out.push(el('details', {}, el('summary', { text: `Small boxes and unclear spots (${small.length}, optional)` }),
-      el('p', { cls: 'note', text: 'End caps, small fixtures and checkout lanes. Answer any that matter to you.' }), sl));
+    for (const b of small) {
+      const n = b.codes.length, name = n === 1 ? b.codes[0] : `${b.codes[0]} to ${b.codes[n - 1]}`;
+      sl.append(el('li', {}, el('span', { cls: 'grow', text: name }),
+        el('div', { cls: 'chips' }, ...[['left', 'L'], ['right', 'R'], ['top', 'T'], ['bottom', 'B']].map(([v, t]) => el('button', { cls: 'chip', 'aria-label': v, 'aria-pressed': String(b.start === v), text: t, on: { click: () => { pushUndo(); b.start = b.start === v ? null : v; state.sel.block = b.id; afterChange(); } } }))),
+        ...((b.axis === 'x' && n <= 3) || n === 1 ? b.codes.map(c => el('button', { cls: 'linkbtn', text: `Draw the shelf for ${c}`, on: { click: () => {
+          state.sel.block = b.id; const r0 = blockRect(b);
+          if (r0) centerOn((r0[0] + r0[2]) / 2, (r0[1] + r0[3]) / 2, Math.min(0.8, state.view.s * 1.5));
+          setMode('shelfbox', { fixCode: c });
+        } } })) : [])));
+    }
+    extra.push(el('b', { text: `Small boxes and unclear spots (${small.length}, optional)` }), sl);
   }
-  out.push(nextBtn('displays', 'Next: displays'));
+  out.push(more('More: answer the rest, all groups', ...extra));
+  out.push(deckFoot(null, { label: answered === runs.length ? 'Looks good, next' : 'Next' }));
   return out;
 }
 
 function panelDisplays() {
   const m = state.marks, z = m.zones, codes = [...new Set([...ZONES.map(x => x[0]), ...Object.keys(z.cells), ...Object.keys(m.lines)])];
-  const out = [el('h2', { text: 'Display zones' }),
-    el('p', { text: 'Item codes like GR1 or FT2 in Spark are displays and pallets. They move, so paint roughly where each kind usually sits.' })];
-  const chips = el('div', { cls: 'chips' });
-  for (const c of codes) {
+  const painted = Object.values(z.cells).filter(s => s.size).length;
+  const out = [deckHead('Display zones', 'optional', 'setup'),
+    el('p', { text: 'Spark lists some items under codes like GR1 or FT2: displays that move around. Pick one, then paint roughly where it usually sits.' })];
+  out.push(el('div', { cls: 'chips scroll' }, ...codes.map(c => {
     const info = ZONES.find(x => x[0] === c), n = (z.cells[c] && z.cells[c].size) || 0;
-    chips.append(el('button', { cls: 'chip', 'aria-pressed': String(state.sel.zone === c), on: { click: () => { state.sel.zone = c; renderPanel(); renderHint(); } } },
-      el('span', { cls: 'sw', style: `background:${zoneColor(c)}` }), `${c}${info ? ' ' + info[1].toLowerCase() : ''}`, n ? el('span', { cls: 'tag', text: String(n) }) : null));
-  }
-  const other = el('input', { type: 'text', placeholder: 'Other code, like MW', 'aria-label': 'Other display code', autocapitalize: 'characters', maxlength: 3 });
-  out.push(chips, el('div', { cls: 'row' }, other, el('button', { cls: 'btn alt', text: 'Add', on: { click: () => { const v = other.value.trim().toUpperCase(); if (!/^[A-Z]{2,3}$/.test(v)) { flash('Use two or three letters'); return; } z.cells[v] = z.cells[v] || new Set(); state.sel.zone = v; renderPanel(); } } })));
-  const tool = (mode, text) => el('button', { cls: 'btn' + (state.mode === mode ? ' on' : ' alt'), text, on: { click: () => setMode(state.mode === mode ? 'pan' : mode) } });
-  out.push(el('div', { cls: 'row' }, tool('paint', 'Paint'), tool('erase', 'Erase'), tool('line', 'Number line'), state.mode !== 'pan' ? el('button', { cls: 'btn alt', text: 'Move map', on: { click: () => setMode('pan') } }) : null));
+    return el('button', { cls: 'chip', 'aria-pressed': String(state.sel.zone === c), on: { click: () => { state.sel.zone = c; if (state.mode === 'pan') setMode('paint'); else { renderPanel(); renderHint(); } } } },
+      el('span', { cls: 'sw', style: `background:${zoneColor(c)}` }), `${c}${info ? ' ' + info[1].toLowerCase() : ''}`, n ? el('span', { cls: 'tag', text: String(n) }) : null);
+  })));
+  const tool = (mode, text) => el('button', { cls: 'btn small' + (state.mode === mode ? ' on' : ' alt'), text, on: { click: () => setMode(state.mode === mode ? 'pan' : mode) } });
+  out.push(el('div', { cls: 'row' }, tool('paint', 'Paint'), tool('erase', 'Erase'), state.mode !== 'pan' ? el('button', { cls: 'btn alt small', text: 'Move the map', on: { click: () => setMode('pan') } }) : null));
+  const other = el('input', { type: 'text', placeholder: 'Like MW', 'aria-label': 'Other display code', autocapitalize: 'characters', maxlength: 3, size: 6 });
   const line = m.lines[state.sel.zone] || [];
-  out.push(el('p', { cls: 'note', text: `Number line for ${state.sel.zone}: ${line.length ? line.length + ' points, starting at display 1' : 'none. Optional: if these displays run in a row, tap them in number order.'}` }));
-  if (line.length) out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Remove last point', on: { click: () => { pushUndo(); line.pop(); afterChange(); } } }), el('button', { cls: 'btn alt', text: 'Clear line', on: { click: () => { pushUndo(); delete m.lines[state.sel.zone]; afterChange(); } } })));
-  if (z.cells[state.sel.zone] && z.cells[state.sel.zone].size) out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn danger', text: `Clear ${state.sel.zone} squares`, on: { click: () => { pushUndo(); z.cells[state.sel.zone] = new Set(); afterChange(); } } })));
-  out.push(el('label', { cls: 'sl' }, `Grid square: ${z.cell} map pixels`,
-    el('input', { type: 'range', min: 16, max: 96, step: 4, value: z.cell, on: { change: e => {
-      pushUndo();
-      const old = z.cell, nw = +e.target.value;
-      for (const [k, s] of Object.entries(z.cells)) z.cells[k] = new Set([...s].map(key => { const [i, j] = key.split(',').map(Number); return Math.floor((i + 0.5) * old / nw) + ',' + Math.floor((j + 0.5) * old / nw); }));
-      z.cell = nw; afterChange();
-    } } })));
-  out.push(nextBtn('save', 'Next: save'));
+  out.push(more('More: other codes, number line, grid size',
+    el('div', { cls: 'row' }, other, el('button', { cls: 'btn alt small', text: 'Add a code', on: { click: () => { const v = other.value.trim().toUpperCase(); if (!/^[A-Z]{2,3}$/.test(v)) { flash('Use two or three letters'); return; } z.cells[v] = z.cells[v] || new Set(); state.sel.zone = v; renderPanel(); } } })),
+    el('p', { cls: 'note', text: `Number line for ${state.sel.zone}: ${line.length ? line.length + ' points, starting at display 1' : 'none. If these displays run in a row, tap them in number order.'}` }),
+    el('div', { cls: 'row' }, tool('line', 'Number line'),
+      line.length ? el('button', { cls: 'btn alt small', text: 'Remove last point', on: { click: () => { pushUndo(); line.pop(); afterChange(); } } }) : null,
+      line.length ? el('button', { cls: 'btn alt small', text: 'Clear line', on: { click: () => { pushUndo(); delete m.lines[state.sel.zone]; afterChange(); } } }) : null),
+    z.cells[state.sel.zone] && z.cells[state.sel.zone].size ? el('button', { cls: 'btn danger small', text: `Clear ${state.sel.zone} squares`, on: { click: () => { pushUndo(); z.cells[state.sel.zone] = new Set(); afterChange(); } } }) : null,
+    el('label', { cls: 'sl' }, `Grid square: ${z.cell} map pixels`,
+      el('input', { type: 'range', min: 16, max: 96, step: 4, value: z.cell, on: { change: e => {
+        pushUndo();
+        const old = z.cell, nw = +e.target.value;
+        for (const [k, s] of Object.entries(z.cells)) z.cells[k] = new Set([...s].map(key => { const [i, j] = key.split(',').map(Number); return Math.floor((i + 0.5) * old / nw) + ',' + Math.floor((j + 0.5) * old / nw); }));
+        z.cell = nw; afterChange();
+      } } }))));
+  out.push(deckFoot(null, { label: painted ? 'Looks good, next' : 'Skip, next' }));
   return out;
 }
 
 function panelSave() {
   const m = state.marks, nameIn = el('input', { type: 'text', value: state.store.name, placeholder: 'Store name, like Logan Supercenter', 'aria-label': 'Store name' });
   nameIn.addEventListener('change', () => { state.store.name = nameIn.value.trim(); renderSteps(); scheduleSave(); });
-  const zonesPainted = Object.values(m.zones.cells).filter(s => s.size).length;
-  const out = [el('h2', { text: 'Finish' }), el('label', { cls: 'sl' }, 'Store name', nameIn)];
-  if (!state.map) { out.push(el('p', { text: 'Build a map in step 1 first.' })); return out; }
-  const check = el('ul', { cls: 'list' });
-  const item = (ok, text) => check.append(el('li', {}, el('span', { cls: 'tag', text: ok ? 'Done' : 'Open' }), el('span', { cls: 'grow', text })));
-  item(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All listed codes placed');
-  item(m.doors.length > 0, `${m.doors.length} door${m.doors.length === 1 ? '' : 's'} marked`);
-  item(m.checkouts.length > 0, m.checkouts.length ? `${m.checkouts.length} self-checkout area${m.checkouts.length === 1 ? '' : 's'} marked` : 'Self-checkout not marked');
-  { const runs = m.blocks.filter(b => b.axis === 'h' || b.axis === 'v'); item(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} shelf groups answered`); }
-  item(zonesPainted > 0, `${zonesPainted} display zone${zonesPainted === 1 ? '' : 's'} painted`);
-  out.push(check, el('p', { cls: 'note', text: saveText() }));
-  out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
-  out.push(el('h3', { text: 'Share or back up' }), el('p', { text: 'A map file holds the map and every mark. Send it to another driver, or keep it somewhere safe.' }),
-    el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Share map file', on: { click: () => shareOpenMap() } }),
-      el('button', { cls: 'btn alt', text: 'Save map picture', on: { click: exportPng } })));
-  if (state.store.id) out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn danger', text: 'Delete this map', on: { click: confirmDelete } })));
+  const out = [deckHead('Finish', '', 'setup'), el('label', { cls: 'sl' }, 'Store name', nameIn)];
+  nameIn.style.minHeight = '40px';
+  if (!state.map) { out.push(el('p', { text: 'Build a map in step 1 first.' }), deckFoot(el('span'))); return out; }
+  const runs = sectionRuns();
+  const line = (ok, text, step) => el('li', {}, el('span', { cls: 'mark' + (ok ? ' ok' : ''), text: ok ? '✓' : '!' }), el('span', { cls: 'grow', text }),
+    ok ? null : el('button', { cls: 'linkbtn', text: 'Fix', on: { click: () => go(step) } }));
+  out.push(el('ul', { cls: 'checks' },
+    line(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All codes placed', 'codes'),
+    line(m.doors.length > 0, m.doors.length ? `${m.doors.length} door${m.doors.length === 1 ? '' : 's'}` : 'No doors marked', 'doors'),
+    line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} shelf groups answered`, 'sections')));
+  out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Share map file (backup)', on: { click: () => shareOpenMap() } }),
+    el('button', { cls: 'btn alt small', text: 'Save picture', on: { click: exportPng } })));
+  out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
   return out;
 }
-function nextBtn(step, text) { return el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text, on: { click: () => go(step) } })); }
 
 // ---------- saving, on this phone ----------
 let saveTimer = 0, savePending = false;
@@ -2595,7 +2590,7 @@ function serialize(withImage) {
     v: 2, app: 'shopping-for-strangers', name: state.store.name || 'Unnamed store', saved: Date.now(),
     map: { asset: state.map.asset || null, w: state.map.w, h: state.map.h, clean: 1, built: state.map.built || Date.now() },
     codes: m.codes.map(r => [r.c, Math.round(r.x * 10) / 10, Math.round(r.y * 10) / 10, r.st]),
-    review: m.review, doors: m.doors, checkouts: m.checkouts, pickup: m.pickup || null, fixes: m.fixes || {},
+    review: m.review, doors: m.doors, fixes: m.fixes || {},
     blocks: m.blocks.map(b => ({ id: b.id, prefix: b.prefix, codes: b.codes, axis: b.axis, start: b.start, ...(b.shelves ? { shelves: b.shelves } : {}) })),
     blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
@@ -2705,10 +2700,10 @@ function askDialog(title, text, okText, onOk, cancelText = 'Cancel', okCls = 'bt
 }
 function hasMarks() {
   const m = state.marks;
-  return !!state.map && (m.doors.length > 0 || m.checkouts.length > 0 || m.blocks.some(b => b.start) || Object.values(m.zones.cells).some(s => s.size) || Object.values(m.lines).some(l => l.length) || m.codes.some(r => r.st === 'u'));
+  return !!state.map && (m.doors.length > 0 || m.blocks.some(b => b.start) || Object.values(m.zones.cells).some(s => s.size) || Object.values(m.lines).some(l => l.length) || m.codes.some(r => r.st === 'u'));
 }
 function confirmRebuild() {
-  askDialog('Build the map again?', 'The new map replaces this one, and the marks you made on it (doors, self-checkouts, sections, displays and codes you placed) start over.', 'Build again', buildMap, 'Keep this map', 'btn');
+  askDialog('Build the map again?', 'The new map replaces this one, and the marks you made on it (doors, sections, displays and codes you placed) start over.', 'Build again', buildMap, 'Keep this map', 'btn');
 }
 async function deleteStore(id, name) {
   askDialog(`Delete ${name || 'this map'}?`, 'This removes the map and all its marks from this phone. Share the map file first if you might want it back.', 'Delete', async () => {
@@ -2916,11 +2911,11 @@ function pageHelp() {
       p('Most stores take 6 to 12 screenshots. Leftover zoom buttons and the blue item pin are painted out for you, and a zoomed-out overview shot is simply skipped.')),
 
     sec('setup', 'Making a map, step by step',
-      p('On the Maps tab, tap New map. The steps run across the top and you can go back to any of them later.'),
-      step(1, 'Screenshots', 'Add your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on. If it says part of the store is missing, add a screenshot of that part and build again.'),
-      step(2, 'Aisle codes', ['Red dots were read from the map. Amber ones were only partly read: tap one and confirm it. Codes the reader missed are listed under To place; tap one, then tap where its label is on the map.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.'], 'clip-codes', 'Placing a missed aisle code on the map'),
-      step(3, 'Doors and self-checkout', 'Tap Mark doors, then tap every entrance you might park by. If you like, mark the pickup area where you get carts and drop off orders. Last, tap Draw a box and drag over each self-checkout area, so a route can end at the closest one.', 'clip-doors', 'Marking doors, the pickup area and a self-checkout'),
-      step(4, 'Where section 1 starts', ["Shelves side by side that run the same way form a group, and one answer covers the group. Tap Show, then pick the end where section 1 is. Skip any group you never shop.", "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. The section tags on the shelves work too, next time you're in the store."], 'clip-sections', 'Answering where section 1 starts for each shelf group'),
+      p('On the Maps tab, tap New map. Each step fits on one screen: the map on top, what to do under it, and an orange button at the bottom that moves you on. The numbers across the top jump to any step.'),
+      step(1, 'Screenshots', ['Choose your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on.', 'If it warns that part of the store may be missing, tap Show me. If that part really is missing, tap Add a screenshot. If your screenshots do cover the whole store, tap Looks good and carry on.']),
+      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.'], 'clip-codes', 'Placing a missed aisle code on the map'),
+      step(3, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
+      step(4, 'Sections', ['The app outlines one group of shelves at a time. Tap the end where section 1 is and it moves to the next group. Skip any group you never shop.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right group, or every up-down group, in one tap."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
       step(5, 'Display zones', 'Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint roughly where that kind usually sits. This step is optional, but it keeps those items off the Unplaced list.', 'clip-displays', 'Painting a display zone'),
       step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
 
@@ -2938,7 +2933,7 @@ function pageHelp() {
         li(b('Not here? '), "If an item wasn't where the app put it, tap More, then Not here?, then tap where you found it. The app remembers that spot for this store and uses it next time."),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
         li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
-        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at and End at pick a door, the pickup area or a self-checkout.')),
+        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by; normally it is the one you came in.')),
       p("The summary shows how much shorter the route is than walking Spark's list in order.")),
 
     sec('share', 'Sharing maps',
@@ -3009,7 +3004,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 loadSettings();
 state.order = blankOrder();
 {

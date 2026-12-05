@@ -33,20 +33,20 @@
 <main id="main">
   <section class="page" id="page" aria-live="polite"></section>
   <div class="editbar" id="editbar">
-    <button class="btn alt small" id="backToMaps">&larr; Maps</button>
+    <button class="btn alt small" id="backToMaps" aria-label="Back to Maps">&larr;<span class="lbl"> Maps</span></button>
     <nav class="steps" id="steps" aria-label="Map setup steps">
-      <button data-step="map"><span class="n">1</span>Screenshots</button>
-      <button data-step="codes"><span class="n">2</span>Codes</button>
-      <button data-step="doors"><span class="n">3</span>Doors</button>
-      <button data-step="sections"><span class="n">4</span>Sections</button>
-      <button data-step="displays"><span class="n">5</span>Displays</button>
-      <button data-step="save"><span class="n">6</span>Finish</button>
+      <button data-step="map"><span class="n">1</span><span class="lbl">Screenshots</span></button>
+      <button data-step="codes"><span class="n">2</span><span class="lbl">Codes</span></button>
+      <button data-step="doors"><span class="n">3</span><span class="lbl">Doors</span></button>
+      <button data-step="sections"><span class="n">4</span><span class="lbl">Sections</span></button>
+      <button data-step="displays"><span class="n">5</span><span class="lbl">Displays</span></button>
+      <button data-step="save"><span class="n">6</span><span class="lbl">Finish</span></button>
     </nav>
   </div>
   <div class="work" id="work">
     <section class="viewer" id="viewer" aria-label="Store map">
       <canvas id="cv"></canvas>
-      <div class="empty" id="empty"><div><b>Your store map shows up here</b>Add your zoomed-in map screenshots and the app reads the aisle labels, lines the shots up and stitches one map.</div></div>
+      <div class="empty" id="empty"><div><img class="emptyart" src="help/map-shots.svg" alt="A store map with screenshots taken across it in overlapping rows"><b>Your store map shows up here</b>Screenshot the Walmart store map in rows, each shot overlapping the last by about a third.</div></div>
       <div class="vtools">
         <button id="zIn" aria-label="Zoom in">+</button>
         <button id="zOut" aria-label="Zoom out">&minus;</button>

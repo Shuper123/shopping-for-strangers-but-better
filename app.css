@@ -222,3 +222,63 @@ details summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;alig
 [hidden]{display:none!important}
 .note-card{background:var(--panel);border-style:dashed}
 .note-card p{margin:0;font-size:14px;color:var(--mute)}
+
+/* ---------- map setup: the map on top, a short deck of what to do under it ---------- */
+.deckhead{display:flex;align-items:center;gap:10px}
+.deckhead h2{font-size:20px;margin:0;line-height:1.2}
+.stepof{display:block;font-size:11px;color:var(--mute);font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.deckstat{font-size:13px;color:var(--mute);white-space:nowrap}
+.helpq{flex:none;width:36px;height:36px;border-radius:18px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-weight:800;font-size:16px;cursor:pointer}
+.deckfoot{position:sticky;bottom:0;z-index:2;display:flex;gap:8px;align-items:center;margin-top:auto;padding:10px 0 calc(10px + var(--safeb));background:var(--bg);border-top:1px solid var(--line)}
+.deckfoot .btn{min-height:50px}
+.deckfoot .btn.go{font-size:16px}
+.deckfoot>.btn.alt:first-child{min-width:56px}
+.grow{flex:1;min-width:0}
+.panel .facts{color:var(--ink);font-size:15px}
+.facts b{font-weight:800}
+.todo{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+.card.tight{padding:10px 12px;gap:8px}
+.card.current{border:2px solid #d29922}
+.chips.big .chip{min-height:50px;padding:6px 18px;font-size:16px;flex:1;justify-content:center}
+.chips.scroll{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+.chips.scroll::-webkit-scrollbar{display:none}
+.chips.scroll .chip{flex:none}
+.thumbs{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none}
+.thumbs img{height:76px;aspect-ratio:9/20;object-fit:cover;border-radius:6px;border:1px solid var(--line);flex:none}
+.thumbs .bad{outline:3px solid var(--red)}
+details.more{border-top:1px solid var(--line)}
+details.more>summary{font-size:14px;color:var(--mute);font-weight:600}
+.morebody{display:flex;flex-direction:column;gap:10px;padding:2px 0 10px}
+ul.checks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
+ul.checks li{display:flex;align-items:center;gap:10px;min-height:36px;font-size:15px}
+.mark{flex:none;width:24px;height:24px;border-radius:12px;display:grid;place-items:center;font-weight:800;font-size:13px;background:#d29922;color:#fff}
+.mark.ok{background:#137a52}
+.note.bad{color:var(--red)!important}
+.emptyart{display:block;width:100%;max-width:340px;margin:0 auto 12px;border-radius:12px;border:1px solid var(--line);background:#fff}
+@media (min-width:901px){.panel .deckfoot{margin-left:-16px;margin-right:-16px;padding-left:16px;padding-right:16px}}
+@media (max-width:900px){
+  body.view-edit .tabs{display:none}
+  body.view-edit main{padding-bottom:0;overflow:hidden}
+  body.view-edit .brand .name{display:none}
+  body.view-edit .editbar{position:static;padding:6px 10px;gap:6px}
+  body.view-edit .work{display:flex;flex-direction:column;flex:1;min-height:0}
+  body.view-edit .viewer{flex:1 1 auto;height:auto;min-height:170px}
+  body.view-edit:not(.hasmap) .viewer{height:auto;min-height:150px}
+  body.view-edit .panel{flex:0 1 auto;max-height:58%;overflow-y:auto;overflow-x:hidden;padding:10px 14px 0;gap:10px;border-top:1px solid var(--line)}
+  body.view-edit .empty{padding:12px}
+  body.view-edit .empty b{font-size:16px}
+  body.view-edit .empty{font-size:14px;line-height:1.4}
+  body.view-edit .emptyart{max-width:min(320px,100%);margin-bottom:8px}
+  .steps{gap:4px}
+  .steps button{padding:4px 10px;min-height:38px}
+  .steps button:not([aria-current=step]) .lbl{display:none}
+  .steps button:not([aria-current=step]) .n{margin:0;opacity:1}
+  #backToMaps .lbl{display:none}
+  #backToMaps{min-width:40px}
+  .vtools{gap:4px}
+  .vtools button{width:40px;height:40px}
+}
+.links{display:flex;flex-wrap:wrap;gap:0 14px}
+.links .linkbtn{min-height:34px;padding:4px 0}
+ul.checks li{min-height:32px}
+body.view-edit .panel .sl{gap:2px}
