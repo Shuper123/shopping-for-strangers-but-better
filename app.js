@@ -1406,6 +1406,11 @@ function tap(m, screen) {
     afterChange(); return;
   }
   if (state.mode === 'fix') { foundHere(m); return; }
+  if (state.mode === 'here') {                 // replan the rest of the route from this spot
+    state.mode = 'pan'; cv.style.cursor = 'grab'; renderHint();
+    if (state.order.result) { logEvent('here', { at: [Math.round(m.x), Math.round(m.y)] }); findRoute({ from: { x: m.x, y: m.y } }); }
+    return;
+  }
   if (state.mode === 'door') {
     pushUndo();
     const i = state.marks.doors.findIndex(([x, y]) => near(x, y, 22));
@@ -1484,6 +1489,7 @@ function renderHint() {
   if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
   else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
   else if (state.mode === 'fix') msg = state.sel.fixKind === 'aisle' ? `Tap where ${state.sel.addCode}'s label would be, at the end of its shelf${state.sel.addFor !== state.sel.addCode ? ` (${state.sel.addFor} is its back)` : ''}` : 'Tap the spot on the map where you found it';
+  else if (state.mode === 'here') msg = 'Tap where you are now. The rest of the route is planned from there.';
   else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
   else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
   else if (state.mode === 'erase') msg = 'Erasing: drag over painted squares';
@@ -1491,7 +1497,7 @@ function renderHint() {
   if (!msg) { h.classList.remove('on'); return; }
   h.append(el('span', { text: msg, style: 'flex:1' }));
   if (state.mode === 'place' && state.sel.queue) h.append(el('button', { text: 'Skip', on: { click: () => { const r = state.marks.review, i = r.indexOf(state.sel.place); const next = r[(i + 1) % r.length]; state.sel.place = next === state.sel.place ? null : next; if (!state.sel.place) setMode('pan'); else renderHint(); } } }));
-  h.append(el('button', { text: state.mode === 'fix' ? 'Cancel' : 'Done', on: { click: () => setMode('pan', { place: null, queue: false }) } }));
+  h.append(el('button', { text: state.mode === 'fix' || state.mode === 'here' ? 'Cancel' : 'Done', on: { click: () => setMode('pan', { place: null, queue: false }) } }));
   h.classList.add('on');
 }
 function go(step) {
@@ -1523,9 +1529,12 @@ async function readLines(canvas, worker) {
   return out;
 }
 // Read Spark's Shopping Preview screenshots (a long scrolling screenshot is fine): each item's name, aisle, section and quantity.
-async function readOrder(files) {
-  const o = state.order;
-  o.reading = { note: 'Starting', done: 0, total: 0 }; o.result = null; renderPanel();
+// With merge, the screenshots are of the order's current list in the middle of a shop: items already in the order keep
+// their check marks, new ones are added and the rest of the route is planned again from the last stop checked off.
+async function readOrder(files, { merge = false } = {}) {
+  const o = state.order, prev = o.result;
+  merge = merge && o.items.length > 0;
+  o.reading = { note: 'Starting', done: 0, total: 0, merge }; if (!merge) o.result = null; renderPanel();
   const T = { t0: performance.now() }, lap = n => { T[n] = Math.round(performance.now() - T.t0); };
   let pairs = null;
   try {
@@ -1614,13 +1623,44 @@ async function readOrder(files) {
     aisles.sort((a, b) => a.y - b.y);
     o.timing = T;
     o.lines = lines.map(l => Math.round(l.y) + ' ' + l.t + (l.alt ? ' || ' + l.alt.join(' || ') : ''));       // what the reader saw, for checking
-    const items = mergeShots(parseOrder(lines, badges));
-    o.items = items; o.done = {}; o.pins = {}; o.open = null; o.result = null; o.reading = null; o.readSecs = Math.round((performance.now() - T.t0) / 1000);
-    o.note = items.length ? '' : "No items found. Check that the screenshots show the item list with each item's aisle and section.";
-    saveOrder();
-  } catch (e) { o.reading = null; o.note = 'Could not read those screenshots.'; }
+    const items = mergeShots(parseOrder(lines, badges)), secs = Math.round((performance.now() - T.t0) / 1000);
+    if (merge) {
+      o.reading = null; o.result = prev;
+      if (!items.length) { o.note = "No items found in those screenshots. Check that they show the item list with each item's aisle and section."; }
+      else {
+        const added = mergeItems(items);
+        logEvent('read', { n: items.length, secs, update: true, added: added.length, names: added.map(it => it.name).slice(0, 20) });
+        flash(added.length ? `${added.length} new item${added.length === 1 ? '' : 's'} added` : 'No new items: everything in those screenshots is already on the list');
+        if (added.length && o.result) { o.stale = false; reroute(); return; }
+      }
+    } else {
+      if (o.items.length) logEnd('replaced');
+      o.items = items; o.done = {}; o.pins = {}; o.open = null; o.result = null; o.stale = false; o.cameIn = -1; o.reading = null; o.readSecs = secs;
+      o.note = items.length ? '' : "No items found. Check that the screenshots show the item list with each item's aisle and section.";
+      if (items.length) { logStart('screenshots'); logEvent('read', { n: items.length, secs }); } else saveOrder();
+    }
+  } catch (e) { o.reading = null; if (merge) o.result = prev; o.note = 'Could not read those screenshots.'; }
   finally { try { await Promise.all([ocrB, ocrF].map(w => w.setParameters({ tessedit_pageseg_mode: '11' }))); } catch (e) { /* the map reader sets it again */ } }
   renderPanel(); draw();
+}
+// Add the items a newer read of the list has that the order doesn't: same aisle and section, and a name that mostly
+// matches, counts as the same item. Nothing is removed (a list of what's left to pick won't show what's in the cart).
+function mergeItems(fresh) {
+  const o = state.order, words = s => new Set((s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(w => w.length > 1).slice(0, 8));
+  const same = (a, b) => {
+    if (fixCode(a.code) !== fixCode(b.code) || +a.sec !== +b.sec) return false;
+    const A = words(a.name), B = words(b.name);
+    if (!A.size || !B.size) return true;
+    let k = 0; for (const w of A) if (B.has(w)) k++;
+    return k / Math.min(A.size, B.size) >= 0.6;
+  };
+  const used = new Set(), added = [], t = Date.now();
+  for (const it of fresh) {
+    const m = o.items.find(x => !used.has(x.id) && same(x, it));
+    if (m) { used.add(m.id); continue; }
+    const n = { ...it, added: t }; o.items.push(n); added.push(n);
+  }
+  return added;
 }
 // Read each aisle line up close, two ways (grey with the best model, black-and-white with the fast one), a pair of readers per line.
 async function closeReads(jobs, pairs) {
@@ -1834,13 +1874,137 @@ function mergeShots(items) {
 const orderKey = () => 'sfs-order-' + (state.store.id || 'new');
 function saveOrder() {
   const o = state.order;
-  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, readSecs: o.readSecs || 0 })); } catch (e) { /* this browser keeps no notes */ }
+  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, readSecs: o.readSecs || 0, cameIn: o.cameIn >= 0 ? o.cameIn : -1, log: o.log || null })); } catch (e) { /* this browser keeps no notes */ }
 }
 function loadOrder() {
   try {
     const d = JSON.parse(localStorage.getItem(orderKey()) || 'null');
-    if (d && Array.isArray(d.items)) Object.assign(state.order, { items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, readSecs: d.readSecs || 0 });
+    if (d && Array.isArray(d.items)) Object.assign(state.order, { items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, readSecs: d.readSecs || 0, cameIn: Number.isInteger(d.cameIn) ? d.cameIn : -1, log: d.log && d.log.id ? d.log : null });
   } catch (e) { /* none saved */ }
+}
+
+// ---------- order log ----------
+// Every order is kept on this phone: its items, each route and when each stop was checked off, so a finished order
+// can be looked at later (and shared as a file for testing). The current order's entry is saved with the order and
+// copied into storage as it changes; starting a new order closes it.
+let logTimer = 0;
+const logKey = id => 'log:' + id;
+function logStart(src) {
+  const t = Date.now();
+  state.order.log = { v: 1, id: newId(), store: { id: state.store.id || '', name: state.store.name || '' }, started: t, updated: t, src, items: [], done: {}, events: [] };
+}
+function logEvent(e, extra = {}) {
+  const o = state.order;
+  if (!o.log) { if (!o.items.length) return; logStart('earlier'); }
+  const L = o.log, t = Date.now();
+  L.events.push({ t, e, ...extra });
+  if (L.events.length > 500) L.events.splice(0, L.events.length - 500);
+  L.items = o.items.map(it => ({ id: it.id, name: it.name || '', code: it.code || '', sec: it.sec, ...(it.cold ? { cold: 1 } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.added ? { added: it.added } : {}) }));
+  L.done = { ...o.done }; L.updated = t;
+  if (state.store.name) L.store.name = state.store.name;
+  saveOrder(); logPersist();
+}
+function logPersist(now) {
+  clearTimeout(logTimer);
+  const L = state.order.log; if (!L) return Promise.resolve();
+  const copy = JSON.parse(JSON.stringify(L)), put = () => DB.put('kv', logKey(copy.id), copy).catch(() => { /* still saved with the current order */ });
+  if (now) return put();
+  logTimer = setTimeout(put, 800); return Promise.resolve();
+}
+function logEnd(how) {                        // the order is being replaced or cleared: close its entry
+  const o = state.order, L = o.log; o.log = null;
+  if (!L) return;
+  clearTimeout(logTimer);
+  if (!o.items.length && !L.items.length) { DB.del('kv', logKey(L.id)).catch(() => {}); return; }
+  Object.assign(L, { ended: Date.now(), endedHow: how, done: { ...o.done }, updated: Date.now() });
+  DB.put('kv', logKey(L.id), JSON.parse(JSON.stringify(L))).catch(() => { /* kept as long as storage allows */ });
+}
+async function pastOrders(storeId) {
+  let rows = [];
+  try { rows = (await DB.all('kv')).filter(([k]) => String(k).startsWith('log:')).map(([, v]) => v).filter(v => v && v.id); } catch (e) { /* storage unavailable */ }
+  const cur = state.order.log;
+  if (cur) rows = [cur, ...rows.filter(v => v.id !== cur.id)];
+  return rows.filter(v => !storeId || v.store.id === storeId).sort((a, b) => b.started - a.started);
+}
+const clock = t => t ? new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+const mins = ms => { const m = Math.round(ms / 60000); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; };
+function logFacts(L) {
+  const checks = Object.values(L.done || {}).filter(v => v > 1e12), first = checks.length ? Math.min(...checks) : 0, last = checks.length ? Math.max(...checks) : 0;
+  const routes = L.events.filter(x => x.e === 'route'), firstRoute = routes[0], lastFull = [...routes].reverse().find(x => x.from !== 'here') || firstRoute;
+  return { checks, first, last, routes, firstRoute, lastFull, added: L.items.filter(it => it.added).length };
+}
+function pastOrdersBox(storeId) {
+  const box = el('div', { cls: 'pastlist' }, el('p', { cls: 'note', text: 'Loading' }));
+  const fill = async () => {
+    const rows = await pastOrders(storeId);
+    if (!rows.length) { box.replaceChildren(el('p', { cls: 'note', text: 'No orders yet. Every order you read in is kept here, with its route and when each stop was checked off.' })); return; }
+    box.replaceChildren(...rows.slice(0, 60).map(L => {
+      const f = logFacts(L), cur = state.order.log && state.order.log.id === L.id;
+      const bits = [`${L.items.length} item${L.items.length === 1 ? '' : 's'}`, f.first && f.last > f.first ? mins(f.last - f.first) + ' shopping' : '', f.added ? `${f.added} added` : ''].filter(Boolean).join(' · ');
+      return el('button', { cls: 'pastrow', on: { click: () => showLog(L) } },
+        el('span', { cls: 'grow' }, el('b', { text: `${fmtDate(L.started)}, ${clock(L.started)}` }), storeId ? null : el('span', { cls: 'note', text: L.store.name || 'Unnamed store' }), el('span', { cls: 'note', text: bits })),
+        cur ? el('span', { cls: 'tag', text: 'Now' }) : null);
+    }), el('button', { cls: 'btn alt small', text: 'Save all as a file', on: { click: () => shareLogs(rows) } }));
+  };
+  return el('details', { cls: 'past', on: { toggle: e => { if (e.target.open) fill(); } } }, el('summary', { text: storeId ? 'Past orders at this store' : 'Past orders' }), box);
+}
+function showLog(L) {
+  const body = $('#dialogBody'), dlg = $('#dialog'), f = logFacts(L), cur = state.order.log && state.order.log.id === L.id;
+  const byId = Object.fromEntries(L.items.map(it => [it.id, it]));
+  const r0 = f.firstRoute;
+  const lines = [
+    `${L.items.length} item${L.items.length === 1 ? '' : 's'}${f.added ? `, ${f.added} added during the order` : ''}${L.src === 'typed' ? ', typed in' : ''}.`,
+    r0 ? `Route at ${clock(r0.t)}: ${r0.stops} stops, about ${r0.feet ? r0.feet.toLocaleString() + ' ft' : '?'}${r0.spark ? ` (Spark's order: about ${r0.spark.toLocaleString()} ft)` : ''}, ${r0.start} to ${r0.end}.${f.routes.length > 1 ? ` Planned again ${f.routes.length - 1} time${f.routes.length === 2 ? '' : 's'} after that.` : ''}` : 'No route was planned.',
+    f.first ? `First stop checked off at ${clock(f.first)}, last at ${clock(f.last)}${f.last > f.first ? `: ${mins(f.last - f.first)}` : ''}. ${f.checks.length} of ${L.items.length} items checked off.` : 'Nothing was checked off.',
+    L.ended ? `Closed at ${clock(L.ended)}${L.endedHow === 'new' ? ' (new order)' : L.endedHow === 'replaced' ? ' (another order was read in)' : ''}.` : cur ? 'This is the order you have open now.' : '',
+    f.checks.length ? 'Below: items in the order you checked them off, then the rest.' : '',
+  ].filter(Boolean);
+  // items in the order they were checked off (one number per check-off), then the rest in the latest planned order
+  const seen = new Set(), rowsOut = [];
+  const row = (it, n) => { seen.add(it.id); const t = L.done && L.done[it.id];
+    rowsOut.push(el('li', {}, el('span', { cls: 'num', text: n ? String(n) : '·' }),
+      el('span', { cls: 'grow' }, el('b', { text: `${it.code || '?'} · section ${it.sec}` }), el('span', { text: (it.letter ? it.letter + ': ' : '') + (it.name || 'Item') }),
+        it.added ? el('span', { cls: 'tag', text: `Added ${clock(it.added)}` }) : null, it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null),
+      el('span', { cls: 'note', text: t > 1e12 ? clock(t) : t ? 'done' : '' }))); };
+  const checked = L.items.filter(it => L.done && L.done[it.id] > 1e12).sort((a, b) => L.done[a.id] - L.done[b.id]);
+  let n = 0, lastT = 0;
+  for (const it of checked) { const t = L.done[it.id]; if (t !== lastT) { n++; lastT = t; } row(it, n); }
+  const latest = [...f.routes].reverse()[0];
+  if (latest && latest.order) for (const ids of latest.order) for (const id of ids) if (byId[id] && !seen.has(id)) row(byId[id], 0);
+  for (const it of L.items) if (!seen.has(it.id)) row(it, 0);
+  const evText = x => ({ read: `Read ${x.n} items${x.update ? ` (update, ${x.added || 0} new)` : ''}${x.secs ? ` in ${x.secs} s` : ''}`, route: `Route${x.from === 'here' ? ' from where you were' : ''}: ${x.stops} stops, about ${x.feet ? x.feet.toLocaleString() : '?'} ft`,
+    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off' })[x.e] || x.e;
+  body.classList.add('big');
+  body.replaceChildren(el('h3', { text: `${L.store.name || 'Order'} · ${fmtDate(L.started)}, ${clock(L.started)}` }),
+    ...lines.map(t => el('p', { text: t })),
+    el('ol', { cls: 'stops past' }, ...rowsOut),
+    el('details', {}, el('summary', { text: `Everything that happened (${L.events.length})` }), el('ul', { cls: 'list events' }, ...L.events.map(x => el('li', {}, el('span', { cls: 'note', text: clock(x.t) }), el('span', { text: evText(x) }))))),
+    el('div', { cls: 'row' },
+      !cur && state.map && state.store.id && L.store.id === state.store.id ? el('button', { cls: 'btn alt', text: 'Shop this list again', on: { click: () => { closeDlg(); shopAgain(L); } } }) : null,
+      !cur ? el('button', { cls: 'btn danger', text: 'Delete', on: { click: () => { DB.del('kv', logKey(L.id)).catch(() => {}); closeDlg(); flash('Deleted'); renderPanel(); if (viewKind() === 'page') renderPage(); } } }) : null,
+      el('button', { cls: 'btn alt', text: 'Close', on: { click: () => closeDlg() } })));
+  const closeDlg = () => { dlg.classList.remove('on'); body.classList.remove('big'); };
+  dlg.classList.add('on'); body.scrollTop = 0;
+}
+function shopAgain(L) {                       // load an old list as a new order (for trying the route again)
+  const o = state.order;
+  if (o.items.length) logEnd('replaced');
+  Object.assign(o, { items: L.items.map(it => ({ id: newId().slice(0, 9), name: it.name, code: it.code, sec: it.sec, ...(it.cold ? { cold: true } : {}), ...(it.letter ? { letter: it.letter } : {}) })), result: null, done: {}, pins: {}, open: null, note: '', stale: false, cameIn: -1 });
+  logStart('again'); o.log.from = L.id; logEvent('read', { n: o.items.length, again: L.id });
+  renderAll(); flash('Loaded. Find the route when ready.');
+}
+async function shareLogs(rows) {
+  const json = JSON.stringify({ app: 'shopping-for-strangers', kind: 'orders', version: APP_VERSION, exported: Date.now(), orders: rows }, null, 1);
+  const base = 'orders-' + new Date().toISOString().slice(0, 10);
+  for (const [ext, type] of [['json', 'application/json'], ['txt', 'text/plain']]) {
+    const file = new File([json], `${base}.${ext}`, { type });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'Past orders' }); return; }
+      catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+  }
+  downloadBlob(new Blob([json], { type: 'application/json' }), `${base}.json`);
+  flash('Saved to your downloads');
 }
 
 // The floor you can push a cart on: a grid of small cells, clear of shelves and walls by about a cart's half width.
@@ -2174,6 +2338,11 @@ async function findRoute({ from = null } = {}) {
   try {
     const G = getWalkGrid();
     const placed = placeItems(o.items);
+    if (!from && !prev) {                     // reopened mid-shop with no route: carry on from the item checked off last
+      const last = Object.entries(o.done).filter(([, v]) => v > 1e12).sort((a, b) => b[1] - a[1])[0];
+      const p = last && placed.find(q => q.it.id === last[0] && q.cell >= 0);
+      if (p) from = { x: p.x, y: p.y, name: 'your last stop' };
+    }
     const keep = from && prev ? prev.stops.filter(stopDone) : [];
     const keptIds = new Set(keep.flatMap(st => st.items.map(p => p.it.id)));
     const stops = [];
@@ -2183,13 +2352,17 @@ async function findRoute({ from = null } = {}) {
       if (st) st.items.push(p); else stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p] });
     }
     if (!stops.length && !keep.length) { o.busy = ''; o.note = 'None of the items could be placed on this map.'; renderPanel(); return; }
-    const doorNames = sideNames(m.doors, 'door'), doorEnd = k => ({ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door' });
+    const doorNames = sideNames(m.doors, 'door'), doorEnd = k => ({ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door', k });
     let starts, ends;
-    if (from) starts = [{ pt: [from.x, from.y], name: 'where you are', kind: 'here' }];
+    if (from) starts = [{ pt: [from.x, from.y], name: from.name || 'where you are', kind: 'here' }];
     else if (/^door:\d+$/.test(o.start) && m.doors[+o.start.slice(5)]) starts = [doorEnd(+o.start.slice(5))];
     else starts = m.doors.map((p, k) => doorEnd(k));
     // the walk ends at a door: back out the one you came in (checkout is on the way), another you pick, or the nearest one from where you are
+    // planning the rest mid-shop still heads back to the door you came in, unless any door will do
+    const entered = prev && prev.startDoor >= 0 ? prev.startDoor : o.cameIn >= 0 ? o.cameIn : -1;
+    const cameIn = from && entered >= 0 && m.doors[entered] && o.end !== 'any' ? entered : -1;
     if (/^door:\d+$/.test(o.end) && m.doors[+o.end.slice(5)]) ends = [doorEnd(+o.end.slice(5))];
+    else if (cameIn >= 0) ends = [doorEnd(cameIn)];
     else if (from || o.end === 'any') ends = m.doors.map((p, k) => doorEnd(k));   // any door: whichever makes the walk shortest
     else ends = [{ pt: null, name: '', kind: 'back' }];
     const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length;
@@ -2236,9 +2409,14 @@ async function findRoute({ from = null } = {}) {
       stops: [...keep, ...best.seq.map(k => stops[k])], startName: st0.name, endName: en.kind === 'back' ? (st0.kind === 'door' ? st0.name : 'a door') : en.name,
       total: best.total, free: free.total, app, paths, unplaced: placed.filter(p => p.cell < 0), unreachable: unreachable.length, from: !!from,
       startPt: st0.kind === 'here' ? null : st0.pt, endPt: en.pt || (st0.kind === 'door' ? st0.pt : null), exitPt: best.exit.door >= 0 ? m.doors[best.exit.door] : null,
+      startDoor: st0.kind === 'door' ? st0.k : entered,
       check: { D: D.map(r => Array.from(r, v => Math.round(v * 10) / 10)), n, starts: starts.length, ends: realEnds.length, si: best.si, ei: best.ei, seq: best.seq, rank },
     };
-    o.busy = ''; o.note = ''; o.open = null;
+    o.busy = ''; o.note = ''; o.open = null; o.stale = false;
+    if (o.result.startDoor >= 0) o.cameIn = o.result.startDoor;
+    const R = o.result, ft = shelfPitch() / 11.5;              // map pixels per foot: aisles are about 11.5 ft apart
+    logEvent('route', { from: from ? 'here' : 'door', stops: R.stops.length - keep.length, kept: keep.length, feet: Math.round(R.total / ft), spark: isFinite(R.app) ? Math.round(R.app / ft) : 0, best: Math.round(R.free / ft),
+      start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)) });
   } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
   renderPanel(); draw();
 }
@@ -2263,7 +2441,7 @@ function addCodeAt(c, pt) {
 // right after adding an aisle by hand: which end is section 1, if its shelf is long enough to matter
 function askEnd(b, c, after) {
   if (!b || b.start || groupLen(b) < ASK_LEN * shelfPitch()) { if (after) after(); return; }
-  const body = $('#dialogBody'), dlg = $('#dialog');
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
   const ends = b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : b.axis === 'v' ? [['top', 'Top end'], ['bottom', 'Bottom end']] : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
   const done = v => { dlg.classList.remove('on'); if (v) { pushUndo(); b.start = v; scheduleSave(); } if (after) after(); };
   body.replaceChildren(el('h3', { text: `Which end of ${c} is section 1?` }), el('p', { text: 'As the map shows it on screen. Not sure? Skip it; you can answer it later in Maps, step 5.' }),
@@ -2287,8 +2465,8 @@ function foundHere(pt) {
   for (const it of its) { const code = fixCode(it.code); if (validCode(code)) { m.fixes = { ...(m.fixes || {}), [code + '|' + it.sec]: [Math.round(pt.x), Math.round(pt.y)] }; saved++; } }
   scheduleSave();
   if (state.sel.fixKind === 'found') {
-    for (const it of its) o.done[it.id] = 1;
-    saveOrder();
+    for (const it of its) o.done[it.id] = Date.now();
+    logEvent('moved', { what: its.map(it => `${it.name || it.code} (${it.code} section ${it.sec})`).join(', '), at: [Math.round(pt.x), Math.round(pt.y)] });
     flash(saved ? "Saved. Next time it's routed to this spot." : 'Checked off');
     if (o.result) findRoute({ from: { x: pt.x, y: pt.y } }); else renderPanel();
   } else {
@@ -2296,13 +2474,19 @@ function foundHere(pt) {
     saveOrder(); if (o.result) reroute(); else renderPanel();
   }
 }
-function markStop(st, on) { for (const p of st.items) { if (on) state.order.done[p.it.id] = 1; else delete state.order.done[p.it.id]; } saveOrder(); renderPanel(); draw(); }
+function markStop(st, on) {
+  const o = state.order, t = Date.now();
+  for (const p of st.items) { if (on) o.done[p.it.id] = t; else delete o.done[p.it.id]; }
+  logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: st.items.map(p => p.it.id) });
+  if (on && o.result && o.result.stops.every(stopDone)) logEvent('finished');
+  renderPanel(); draw();
+}
 function notHere(st) {
   const groups = {};
   for (const p of st.items) (groups[p.code + '|' + p.it.sec] = groups[p.code + '|' + p.it.sec] || []).push(p.it);
   const keys = Object.keys(groups);
   if (keys.length === 1) { startFix(groups[keys[0]], 'found'); return; }
-  const body = $('#dialogBody'), dlg = $('#dialog');
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
   body.replaceChildren(el('h3', { text: 'Which one was somewhere else?' }),
     ...keys.map(k => el('button', { cls: 'btn alt wide', text: groups[k].map(it => it.name || it.code).join(', '), on: { click: () => { dlg.classList.remove('on'); startFix(groups[k], 'found'); } } })),
     el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } }));
@@ -2328,21 +2512,22 @@ function panelShop() {
     el('div', {}, el('h2', { text: state.store.name || 'This store' }), el('p', { cls: 'note', text: state.store.sample ? 'Made-up sample store' : state.map.built ? 'Map made ' + fmtDate(state.map.built) : '' })),
     el('button', { cls: 'btn alt small', text: 'Change store', on: { click: () => { closeStore(); renderAll(); } } }))];
   if (o.reading) {
-    out.push(el('div', { cls: 'card' }, el('b', { id: 'readNote', text: o.reading.note }), el('p', { cls: 'note', text: 'The screenshots are read here on this phone and never uploaded.' })));
+    out.push(el('div', { cls: 'card' }, el('b', { id: 'readNote', text: o.reading.note }), el('p', { cls: 'note', text: (o.reading.merge ? 'Looking for items that are new since the order was read. Your check marks stay. ' : '') + 'The screenshots are read here on this phone and never uploaded.' })));
     return out;
   }
   if (o.busy) { out.push(el('div', { cls: 'card' }, el('b', { id: 'routeBusy', text: o.busy }))); return out; }
-  const pick = (label, cls) => el('label', { cls: cls + ' file' }, label,
-    el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': label, on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) readOrder(fs); } } }));
+  const pick = (label, cls, merge = false) => el('label', { cls: cls + ' file' }, label,
+    el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': label, on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) readOrder(fs, { merge }); } } }));
   const sampleOrder = state.store.sample ? el('button', { cls: 'btn alt', text: 'Use the sample order', on: { click: useSampleOrder } }) : null;
   if (!o.items.length) {
     getPairs().catch(() => { /* it loads again when screenshots are chosen */ });       // load the reader while screenshots are picked
     out.push(el('div', { cls: 'card' }, el('h3', { text: 'Add the order' }),
       el('p', { text: "Screenshots of the order's Shopping Preview in Spark: one long scrolling screenshot, or a few that overlap. The app reads each item's aisle and section." }),
       el('div', { cls: 'row' }, pick('Choose screenshots', 'btn go big'), sampleOrder),
-      el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Type the items instead', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1 }); saveOrder(); renderPanel(); } } }),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Type the items instead', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1 }); logStart('typed'); logEvent('add'); renderPanel(); } } }),
         el('button', { cls: 'linkbtn', text: 'How to take these screenshots', on: { click: () => openHelp('order') } }))));
     if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
+    out.push(pastOrdersBox(state.store.id));
     return out;
   }
   const r = o.result;
@@ -2357,18 +2542,23 @@ function panelShop() {
       r.unreachable ? el('p', { cls: 'note bad', text: `${r.unreachable} stop${r.unreachable === 1 ? '' : 's'} couldn't be reached on the map's floor.` }) : null,
       !left ? el('p', { text: `All done. Head to ${r.endName}.` }) : null,
       el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Whole route', on: { click: () => fit() } }),
-        el('button', { cls: 'btn alt small', text: 'New order', on: { click: () => askDialog('Start a new order?', 'The item list and check marks for this order go away.', 'New order', () => { Object.assign(o, { items: [], result: null, done: {}, pins: {}, note: '', open: null, cold: settings.coldLast }); saveOrder(); renderAll(); }, 'Cancel', 'btn') } }))));
+        el('button', { cls: 'btn alt small', text: 'New order', on: { click: () => askDialog('Start a new order?', 'This order and its check marks are kept under Past orders.', 'New order', () => { logEnd('new'); Object.assign(o, { items: [], result: null, done: {}, pins: {}, note: '', open: null, stale: false, cameIn: -1, cold: settings.coldLast, end: settings.anyExit ? 'any' : 'auto' }); saveOrder(); renderAll(); }, 'Cancel', 'btn') } })),
+      left ? el('p', { cls: 'note', text: 'Did the customer add items, or are you somewhere else? Your check marks stay either way.' }) : null,
+      left ? el('div', { cls: 'row' }, pick('Update the list', 'btn alt small', true),
+        el('button', { cls: 'btn alt small', text: "Replan from where I am", on: { click: () => setMode('here') } })) : null));
+    if (o.stale) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'The list changed' }), el('p', { text: 'The route still shows the list as it was. Plan the rest again to include the changes.' }),
+      el('button', { cls: 'btn go small', text: 'Update the route', on: { click: () => { o.stale = false; reroute(); } } })));
     const list = el('ol', { cls: 'stops' });
     r.stops.forEach((st, k) => {
       const key = stopKey(st), done = stopDone(st), open = o.open === key, pinned = st.items.map(p => o.pins[p.it.id]).find(Boolean);
-      const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } saveOrder(); reroute(); };
+      const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } logEvent('pin', { what: `${v === 'first' ? 'Do first' : v === 'last' ? 'Do last' : 'Unpinned'}: ${stopWhere(st)}` }); reroute(); };
       list.append(el('li', { cls: (done ? 'done' : '') + (k === next ? ' next' : ''), 'data-stop': String(k) },
         el('button', { cls: 'stopmain', 'aria-pressed': String(done), 'aria-label': `Stop ${k + 1}, ${stopWhere(st)}. ${done ? 'Checked off. Tap to undo.' : 'Tap to check off.'}`, on: { click: () => markStop(st, !done) } },
           el('span', { cls: 'num', text: String(k + 1) }),
           el('span', { cls: 'grow' }, el('b', { text: stopWhere(st) }),
             ...st.items.map(p => el('span', { cls: 'item' }, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
-              p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null)),
+              p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null)),
             pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Done last' }) : null,
             ...st.items.filter(p => p.how).map(p => el('span', { cls: 'note', text: `${p.code}: ${p.how}` })),
             ...st.items.filter(p => p.it.check).map(p => el('span', { cls: 'note bad', text: `Check: the ${p.it.check}` })))),
@@ -2399,21 +2589,27 @@ function panelShop() {
   const nextLetter = l => ({ '': 'A', A: 'B', B: 'C', C: 'D', D: '' })[l || ''];
   for (const it of o.items) {
     const code = fixCode(it.code), onMap = onMapCode(code);
-    const upd = (k, v) => { it[k] = v; o.result = null; saveOrder(); };
+    const upd = (k, v) => {                 // a change that moves a stop leaves the route out of date instead of dropping it
+      it[k] = v;
+      if (o.result && (k === 'code' || k === 'sec' || k === 'cold')) o.stale = true;
+      logEvent('edit', { what: `${k} of ${it.name || it.code || 'an item'}`, to: v });
+      if (o.stale && o.result) renderPanel();
+    };
     rows.append(el('li', {},
       el('input', { cls: 'in name', value: it.name, placeholder: 'Item', 'aria-label': 'Item name', on: { change: e => upd('name', e.target.value) } }),
       el('label', { cls: 'mini' }, 'Aisle', el('input', { cls: 'in code' + (onMap ? '' : ' bad'), value: it.code, 'aria-label': 'Aisle', autocapitalize: 'characters', on: { change: e => { upd('code', fixCode(e.target.value)); delete it.read; delete it.check; renderPanel(); } } })),
       el('label', { cls: 'mini' }, 'Section', el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, value: it.sec, 'aria-label': 'Section', on: { change: e => { upd('sec', Math.max(1, +e.target.value || 1)); if (it.check) { delete it.check; saveOrder(); renderPanel(); } } } })),
       el('button', { cls: 'chip', 'aria-label': `Order letter: ${it.letter || 'none'}. Tap to change.`, on: { click: () => { upd('letter', nextLetter(it.letter)); if (!it.letter) delete it.letter; renderPanel(); } } }, it.letter ? el('span', { cls: 'letter ' + it.letter, text: it.letter }) : el('span', { text: 'Letter' })),
       el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
-      el('button', { cls: 'btn alt small', text: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); o.result = null; saveOrder(); renderPanel(); draw(); } } }),
+      el('button', { cls: 'btn alt small', text: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
+      it.added ? el('span', { cls: 'tag new', text: `Added ${clock(it.added)}` }) : null,
       onMap ? null : el('span', { cls: 'note bad', text: !code ? 'Needs an aisle.' : !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. Fix the aisle if it was misread.` }),
       onMap && it.read ? el('span', { cls: 'note', text: `Printed ${it.read.replace('read as ', '')}; taken as ${code}.` }) : null,
       it.check ? el('span', { cls: 'note bad', text: `Check this one: the ${it.check}.` }) : null));
   }
   fix.append(el('p', { cls: 'note', text: `${o.readSecs ? `Read in ${o.readSecs} seconds. ` : ''}Check the aisles the reader picked up. A red box means that aisle isn't on this map.` }), rows,
-    el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Add an item', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1 }); o.result = null; saveOrder(); renderPanel(); } } }),
-      pick('Read a different order', 'btn alt small'), sampleOrder));
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Add an item', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1, ...(r ? { added: Date.now() } : {}) }); if (r) o.stale = true; logEvent('add'); renderPanel(); } } }),
+      r ? pick('Update the list', 'btn alt small', true) : null, pick('Read a different order', 'btn alt small'), sampleOrder));
   out.push(fix);
   // route options
   const doorNames = sideNames(m.doors, 'door');
@@ -2435,6 +2631,7 @@ function panelShop() {
   out.push(opts);
   if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
   if (!r) out.push(el('button', { cls: 'btn go big wide', text: 'Find the route', on: { click: () => findRoute() } }));
+  out.push(pastOrdersBox(state.store.id));
   return out;
 }
 async function useSampleOrder() {
@@ -3056,7 +3253,7 @@ function closeStore() {
 }
 function newMap() { closeStore(); state.editing = true; state.step = 'map'; state.tab = 'maps'; try { history.replaceState(null, '', '#maps'); } catch (e) { /* no matter */ } renderAll(); $('#main').scrollTop = 0; }
 function askDialog(title, text, okText, onOk, cancelText = 'Cancel', okCls = 'btn danger') {
-  const body = $('#dialogBody'), dlg = $('#dialog');
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
   body.replaceChildren(el('h3', { text: title }), el('p', { text }),
     el('div', { cls: 'row' }, el('button', { cls: okCls, text: okText, on: { click: () => { dlg.classList.remove('on'); onOk(); } } }),
       el('button', { cls: 'btn alt', text: cancelText, on: { click: () => dlg.classList.remove('on') } })));
@@ -3186,6 +3383,7 @@ function pageShop() {
         storeList.some(s => s.sample) ? null : el('button', { cls: 'btn alt', text: 'Try the sample store', on: { click: () => openSample('shop') } })),
       el('button', { cls: 'linkbtn', text: 'How it works', on: { click: () => openHelp('start') } })));
   }
+  if (real.length) out.push(pastOrdersBox(null));
   return out;
 }
 function pageMaps() {
@@ -3298,7 +3496,9 @@ function pageHelp() {
         li(b('Not here? '), "If an item wasn't where the app put it, tap More, then Not here?, then tap where you found it. The app remembers that spot for this store and uses it next time."),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
         li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
-        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.')),
+        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.'),
+        li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
+        li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
       p("The summary shows how much shorter the route is than walking Spark's list in order.")),
 
     sec('share', 'Sharing maps',
@@ -3349,8 +3549,9 @@ function openSettings() {
 function closeSettings() { $('#sheet').classList.remove('on'); }
 $('#settingsBtn').addEventListener('click', openSettings);
 $('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSettings(); });
-addEventListener('keydown', e => { if (e.key === 'Escape') { closeSettings(); $('#dialog').classList.remove('on'); } });
+addEventListener('keydown', e => { if (e.key === 'Escape') { closeSettings(); $('#dialog').classList.remove('on'); $('#dialogBody').classList.remove('big'); } });
 async function wipeAll() {
+  clearTimeout(logTimer); state.order.log = null;       // so a pending save can't bring an order back
   try {
     for (const n of ['stores', 'blobs', 'kv']) for (const [k] of await DB.all(n)) await DB.del(n, k);
     for (const k of Object.keys(localStorage)) if (k.startsWith('sfs-')) localStorage.removeItem(k);
@@ -3370,7 +3571,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.5.2';
+const APP_VERSION = '1.6.0';
 loadSettings();
 state.order = blankOrder();
 {
