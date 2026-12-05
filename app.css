@@ -298,3 +298,9 @@ body.view-edit .panel .sl{gap:2px}
 .chips.big.four .chip{flex:1 1 40%;min-height:46px}
 .unplaced{display:flex;flex-direction:column;gap:6px;padding:6px 0;border-top:1px solid var(--line)}
 .unplaced:first-of-type{border-top:0}
+.secgroup{display:block;margin:12px 0 4px}
+.secrow{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;margin-bottom:6px}
+.secrow .grow{flex:1;min-width:150px;display:flex;flex-direction:column;gap:2px}
+.secrow .in.sec{width:72px}
+.secrow .pend{flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.dialog .card.big .dlgfoot{position:sticky;bottom:-14px;background:var(--bg);padding:10px 0 4px;margin-top:8px;border-top:1px solid var(--line)}
