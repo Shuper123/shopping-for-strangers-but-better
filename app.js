@@ -103,6 +103,59 @@ function applyTheme() { if (settings.theme === 'light' || settings.theme === 'da
 function recentIds() { try { return JSON.parse(localStorage.getItem('sfs-recent') || '[]'); } catch (e) { return []; } }
 function touchRecent(id) { try { localStorage.setItem('sfs-recent', JSON.stringify([id, ...recentIds().filter(x => x !== id)].slice(0, 30))); } catch (e) { /* no matter */ } }
 
+// ---------- working with no signal ----------
+// The service worker keeps the app's own files as they load. The big ones (the text reader, help videos, the
+// sample store) are downloaded right after install, so a phone that has no signal in the store can still build
+// maps and read orders.
+const offline = { state: 'checking', done: 0, total: 0 };   // checking, downloading, ready, partial, none
+const swOn = 'serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname));
+function offlineFiles() {
+  let simd = true;                                  // the reader uses the faster engine file where the phone supports it
+  try { simd = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])); } catch (e) { simd = false; }
+  return ['vendor/tesseract.min.js', 'vendor/worker.min.js', `vendor/tesseract-core-${simd ? 'simd-' : ''}lstm.wasm.js`, 'vendor/eng-best-int.js', 'vendor/eng-fast.js',
+    'help/map-shots.svg', 'help/order-shots.svg', ...['codes', 'doors', 'sections', 'displays', 'shop'].map(c => `help/clip-${c}.mp4`),
+    'sample/sample-store.json', 'sample/sample-order.png'];
+}
+function offlineText() {
+  const o = offline;
+  return o.state === 'ready' ? 'Ready. Maps, orders and routes all work with no signal.'
+    : o.state === 'downloading' ? `Downloading what it needs to work with no signal: ${o.done} of ${o.total} files (about 11 MB in all, once). Keep the app open on Wi-Fi or data until this says Ready.`
+    : o.state === 'partial' ? `${o.total - o.done} of ${o.total} files still need to download before it works with no signal. It tries again whenever the app opens with a connection.`
+    : o.state === 'none' ? "This browser can't keep the app for use with no signal. Open it in Chrome or Safari and add it to your home screen."
+    : 'Checking whether everything is on this phone.';
+}
+function offlineChanged() {
+  for (const n of document.querySelectorAll('[data-offline]')) {
+    if (n.dataset.offline === 'note') n.hidden = !['downloading', 'partial'].includes(offline.state);
+    else if (n.dataset.offline === 'retry') n.hidden = offline.state !== 'partial';
+    else n.textContent = offlineText();
+  }
+}
+let warming = null;
+function warmOffline() {
+  if (warming) return warming;
+  return warming = (async () => {
+    if (!swOn || !window.caches) { offline.state = 'none'; return offlineChanged(); }
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) await new Promise(r => { navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }); setTimeout(r, 8000); });
+    if (!navigator.serviceWorker.controller) { offline.state = 'partial'; return offlineChanged(); }
+    const files = offlineFiles(), have = async f => !!(await caches.match(new URL(f, location.href).href));
+    const missing = [];
+    for (const f of files) if (!(await have(f))) missing.push(f);
+    offline.total = files.length; offline.done = files.length - missing.length;
+    offline.state = missing.length ? 'downloading' : 'ready'; offlineChanged();
+    for (const f of missing) {
+      try { const r = await fetch(f); if (r.ok) { await r.arrayBuffer(); if (await have(f)) offline.done++; } } catch (e) { /* no signal: tried again next time */ }
+      offlineChanged();
+    }
+    offline.state = offline.done === offline.total ? 'ready' : 'partial';
+    if (offline.state === 'ready') askPersist();
+    offlineChanged();
+  })().catch(() => { offline.state = 'partial'; offlineChanged(); }).finally(() => { warming = null; });
+}
+const offlineNote = () => el('div', { cls: 'card note-card', 'data-offline': 'note', hidden: ['downloading', 'partial'].includes(offline.state) ? undefined : true },
+  el('p', { 'data-offline': 'text', text: offlineText() }));
+
 // ---------- text reader (Tesseract.js, served from this tool's own files) ----------
 // Two English models read differently: the best model misses some narrow 1s that the fast model gets, and the
 // other way round, so every screenshot is read by both.
@@ -126,7 +179,12 @@ function getOcr(note) {
     const [b, f] = await Promise.all([ocrMake('best'), ocrMake('fast')]);
     await Promise.all([b.setParameters({ tessedit_pageseg_mode: '11' }), f.setParameters({ tessedit_pageseg_mode: '11' })]);
     ocrB = b; ocrF = f;
-  })().catch(e => { ocrReady = null; throw e; }));
+  })().catch(e => {
+    ocrReady = null;
+    if (offline.state !== 'ready' && (!navigator.onLine || /Could not load|Failed to fetch|NetworkError|importScripts/i.test(String(e && e.message))))
+      throw new Error("The text reader isn't on this phone yet. Connect to the internet and keep the app open until Settings says it's ready to work with no signal (about 11 MB, once).");
+    throw e;
+  }));
 }
 // Orders are read by as many best/fast pairs as the phone has cores for: one pair on a small phone, up to three on a big one.
 function getPairs(note) {
@@ -2754,6 +2812,7 @@ function pageShop() {
   const out = [el('div', { cls: 'card hero' }, el('h1', { text: 'Start a shop' }),
     el('p', { text: "Pick the store you're shopping at, add screenshots of the order, and follow the shortest walk through the aisles." }))];
   if (storageNote) out.push(el('div', { cls: 'card warn' }, el('p', { text: storageNote })));
+  out.push(offlineNote());
   if (storeList === null) { out.push(el('p', { text: 'Loading your maps' })); return out; }
   const real = storeList.filter(s => !s.sample);
   if (storeList.length) {
@@ -2774,6 +2833,7 @@ function pageMaps() {
     el('p', { text: 'Maps live on this phone. Share a map file to back one up or to give it to another driver.' }),
     el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'New map', on: { click: newMap } }), importBtn('Open a map file', { to: 'maps' }))];
   if (storageNote) out.push(el('div', { cls: 'card warn' }, el('p', { text: storageNote })));
+  out.push(offlineNote());
   if (state.map && !state.store.id) out.push(el('div', { cls: 'card' }, el('b', { text: 'A map in progress' }), el('p', { text: state.build && state.build.running ? 'Still building.' : 'Not saved yet.' }),
     el('div', { cls: 'row' }, el('button', { cls: 'btn', text: 'Continue', on: { click: () => go(state.step || 'map') } }))));
   if (state.shots.length && !state.map) out.push(el('div', { cls: 'card' }, el('b', { text: `${state.shots.length} screenshots added, map not built yet` }),
@@ -2840,7 +2900,7 @@ function pageHelp() {
       p('All of it happens on your phone. Screenshots are read on the phone and never uploaded, and maps stay on the phone until you share one.')),
 
     sec('install', 'Put it on your home screen',
-      p('Added to the home screen, it opens like an app and keeps working with no signal after the first visit.'),
+      p("Added to the home screen, it opens like an app. On the first visit it downloads everything it needs to work with no signal, about 11 MB, once. Keep it open on Wi-Fi or data until Settings, under Working with no signal, says Ready. After that, building maps, reading orders and routes all work in airplane mode."),
       el('ul', {},
         li(b('iPhone: '), 'in Safari, tap Share, then Add to Home Screen.'),
         li(b('Android: '), 'in Chrome, tap the three-dot menu, then Install app or Add to Home screen.')),
@@ -2913,6 +2973,9 @@ function openSettings() {
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake)),
     el('section', {}, el('h3', { text: 'Look' }), theme),
+    el('section', {}, el('h3', { text: 'Working with no signal' }),
+      el('p', { cls: 'note', 'data-offline': 'text', text: offlineText() }),
+      el('div', { cls: 'row', 'data-offline': 'retry', hidden: offline.state === 'partial' ? undefined : true }, el('button', { cls: 'btn alt small', text: 'Download now', on: { click: () => warmOffline() } }))),
     el('section', {}, el('h3', { text: 'Your data' }),
       el('p', { cls: 'note', text: 'Maps, orders and settings are saved only on this phone. Screenshots are read on the phone and never uploaded. Share a map file to back up a map.' }),
       el('div', { cls: 'row' }, el('button', { cls: 'btn danger small', text: 'Delete everything', on: { click: () => { closeSettings(); askDialog('Delete every map and order?', 'This clears the app from this phone. Maps you shared as files are not affected.', 'Delete everything', wipeAll, 'Keep them'); } } }))),
@@ -2946,7 +3009,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -2960,6 +3023,8 @@ renderAll();
   if (state.tab === 'shop' && last && storeList && storeList.some(s => s.id === last) && !state.map) await openStore(last, { tab: 'shop' });
   if (location.hash.startsWith('#help-')) openHelp(location.hash.slice(6));
 })();
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
-window.__sfs = { walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
+setTimeout(warmOffline, 1200);
+addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
+window.__sfs = { offline, warmOffline, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
