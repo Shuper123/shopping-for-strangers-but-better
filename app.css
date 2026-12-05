@@ -283,3 +283,5 @@ ul.checks li{display:flex;align-items:center;gap:10px;min-height:36px;font-size:
 ul.checks li{min-height:32px}
 body.view-edit .panel .sl{gap:2px}
 .chips.big.four .chip{flex:1 1 40%;min-height:46px}
+.unplaced{display:flex;flex-direction:column;gap:6px;padding:6px 0;border-top:1px solid var(--line)}
+.unplaced:first-of-type{border-top:0}
