@@ -282,3 +282,4 @@ ul.checks li{display:flex;align-items:center;gap:10px;min-height:36px;font-size:
 .links .linkbtn{min-height:34px;padding:4px 0}
 ul.checks li{min-height:32px}
 body.view-edit .panel .sl{gap:2px}
+.chips.big.four .chip{flex:1 1 40%;min-height:46px}

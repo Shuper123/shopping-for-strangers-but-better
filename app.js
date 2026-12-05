@@ -30,7 +30,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {} };
+  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {} };
 }
 
 // ---------- small helpers ----------
@@ -1101,8 +1101,9 @@ function render() {
     for (const c of cuts) { const p = 40; g.strokeRect(c.r[0] - p, c.r[1] - p, c.r[2] - c.r[0] + 2 * p, c.r[3] - c.r[1] + 2 * p); }
     g.setLineDash([]);
   }
-  const blk = st === 'sections' && state.marks.blocks.find(b => b.id === state.sel.block);
-  const br = blk && blockRect(blk);
+  const zsel = st === 'sections' && String(state.sel.block || '').startsWith('zone:') && zoneStrips().find(z => 'zone:' + z.code === state.sel.block);
+  const blk = st === 'sections' && (state.marks.blocks.find(b => b.id === state.sel.block) || (zsel ? { r: zsel.r } : null));
+  const br = blk && (blk.r || blockRect(blk));
   if (br) {
     g.strokeStyle = '#d29922'; g.fillStyle = 'rgba(210,153,34,.14)';
     if (blk.shelves) {
@@ -1889,16 +1890,10 @@ function placeItems(items) {
   const m = state.marks, G = getWalkGrid();
   const byCode = new Map(), blockOf = new Map();
   for (const b of m.blocks) for (const c of b.codes) { blockOf.set(c, b); if (b.shelves && b.shelves[c]) byCode.set(c, b.shelves[c]); }
-  // typical step between neighbouring shelves, for spacing sections
-  const steps = [];
-  for (const b of m.blocks) if (b.shelves && (b.axis === 'h' || b.axis === 'v')) {
-    const cs = b.codes.filter(c => b.shelves[c]);
-    for (let i = 1; i < cs.length; i++) { const r1 = b.shelves[cs[i - 1]], r2 = b.shelves[cs[i]]; steps.push(b.axis === 'h' ? Math.abs((r1[1] + r1[3]) - (r2[1] + r2[3])) / 2 : Math.abs((r1[0] + r1[2]) - (r2[0] + r2[2])) / 2); }
-  }
-  steps.sort((a, b) => a - b);
-  const pitch = steps.length ? steps[steps.length >> 1] : 80, secPx = Math.max(6, pitch / 5);
-  const maxSec = {};
-  for (const it of items) { const p = pre(it.code), n = num(it.code); if (isNaN(n)) continue; const sh = p + (n % 2 ? n : n - 1); if (it.sec < 100) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); }
+  const pitch = shelfPitch(), secPx = sectionPx(), askMin = ASK_LEN * pitch;
+  const maxSec = {}, maxDisp = {};
+  for (const it of items) { const p = pre(it.code), n = num(it.code); if (isNaN(n)) continue; const sh = p + (n % 2 ? n : n - 1); if (it.sec < 100) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); }
+  const strips = Object.fromEntries(zoneStrips(pitch).map(z => [z.code, z]));
   const out = [];
   for (const it of items) {
     const code = fixCode(it.code), p = pre(code), n = num(code), learned = validCode(code) && m.fixes && m.fixes[code + '|' + it.sec];
@@ -1908,8 +1903,8 @@ function placeItems(items) {
     else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
     else {
       const shelfCode = p + (n % 2 ? n : n - 1), r = byCode.get(shelfCode), b = blockOf.get(shelfCode);
-      if (r && b && (b.axis === 'h' || b.axis === 'v')) {
-        const H = b.axis === 'h';
+      if (r && b && (b.axis === 'h' || b.axis === 'v' || b.start)) {
+        const H = b.axis === 'h' || (b.axis !== 'v' && (b.start === 'left' || b.start === 'right')), short = groupLen(b) < askMin;
         // odd faces the shelf below it in number, even the one above; with no neighbour, the side with more floor
         const other = n % 2 ? [p + (n - 2), -1, p + (n + 2), 1] : [p + (n + 1), -1, p + (n - 3), 1];
         let side = 0;
@@ -1922,12 +1917,13 @@ function placeItems(items) {
           const probe = s => { let k = 0; for (let t = 6; t <= 40; t += 6) { const [x, y] = H ? [(r[0] + r[2]) / 2, s < 0 ? r[1] - t : r[3] + t] : [s < 0 ? r[0] - t : r[2] + t, (r[1] + r[3]) / 2]; const i = Math.floor(y / G.C) * G.gw + Math.floor(x / G.C); if (G.ok[i]) k++; } return k; };
           side = probe(1) >= probe(-1) ? 1 : -1;
         }
-        const len = H ? r[2] - r[0] : r[3] - r[1], cnt = Math.max(2, Math.round(len / secPx), (maxSec[shelfCode] || 0) + 1), w = len / cnt;
+        const len = H ? r[2] - r[0] : r[3] - r[1], cnt = Math.max(2, Math.round(len / sectionPx(b)), (maxSec[shelfCode] || 0) + 1), w = len / cnt;
         const st = b.start || (H ? 'right' : 'bottom');
         let t;                                // distance along the shelf from its left/top end
         if (it.sec >= 100) t = st === 'right' || st === 'bottom' ? len + 12 : -12;    // end caps
+        else if (!b.start && short) t = len / 2;                                      // a small fixture: its middle is close enough
         else t = st === 'right' || st === 'bottom' ? len - (it.sec - 0.5) * w : (it.sec - 0.5) * w;
-        if (!b.start) how = 'section 1 end not set';
+        if (!b.start && !short) how = 'section 1 end not set';
         const off = 14;
         pt = H ? [r[0] + t, side < 0 ? r[1] - off : r[3] + off] : [side < 0 ? r[0] - off : r[2] + off, r[1] + t];
       } else if (r) {                         // a small box or display: anywhere beside it
@@ -1938,7 +1934,17 @@ function placeItems(items) {
         pt = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
       } else if (m.zones.cells[p] && m.zones.cells[p].size) {     // a pallet or display area you painted
         const line = m.lines[p];
+        const zs = strips[p], zst = m.zoneStart && m.zoneStart[p];
         if (line && line.length) { pt = line[Math.min(line.length - 1, Math.max(0, n - 1))]; how = n > line.length ? 'past the end of its number line' : ''; }
+        else if (zs && zst && !isNaN(n)) {
+          const cz = m.zones.cell, H = zst === 'left' || zst === 'right', cells = [...m.zones.cells[p]].map(k => k.split(',').map(Number)).map(([i, j]) => [(i + 0.5) * cz, (j + 0.5) * cz]);
+          const along = c => H ? c[0] : c[1], lo = Math.min(...cells.map(along)) - cz / 2, hi = Math.max(...cells.map(along)) + cz / 2, L = hi - lo;
+          const cnt = Math.max(2, Math.round(L / secPx), maxDisp[p] || 0), w = L / cnt;
+          const a = zst === 'right' || zst === 'bottom' ? hi - (Math.min(n, cnt) - 0.5) * w : lo + (Math.min(n, cnt) - 0.5) * w;
+          const near = cells.filter(c => Math.abs(along(c) - a) <= cz * 0.75), use = near.length ? near : [cells.reduce((best, c) => Math.abs(along(c) - a) < Math.abs(along(best) - a) ? c : best)];
+          const cross = use.reduce((sum, c) => sum + (H ? c[1] : c[0]), 0) / use.length;
+          pt = H ? [a, cross] : [cross, a];
+        }
         else {
           const cells = [...m.zones.cells[p]].map(k => k.split(',').map(Number)), cz = m.zones.cell;
           const cx = cells.reduce((s, c) => s + c[0], 0) / cells.length, cy = cells.reduce((s, c) => s + c[1], 0) / cells.length;
@@ -1987,16 +1993,24 @@ function bestOrder(D, n, s, e, rank) {
         if (delta < -1e-6) { seq.splice(i, j - i + 1, ...seq.slice(i, j + 1).reverse()); changed = true; }
       }
       for (let L = 1; L <= 3; L++) for (let i = 0; i + L <= n; i++) {          // move seq[i..i+L-1] elsewhere, either way round
-        const seg = seq.slice(i, i + L), rest = [...seq.slice(0, i), ...seq.slice(i + L)];
-        let bestC = cost(seq), bestSeq = null;
-        for (let k = 0; k <= rest.length; k++) for (const sg of [seg, [...seg].reverse()]) {
-          if (k === i && sg === seg) continue;
-          const cand = [...rest.slice(0, k), ...sg, ...rest.slice(k)];
-          if (!inOrder(cand)) continue;
-          const c = cost(cand);
-          if (c < bestC - 1e-6) { bestC = c; bestSeq = cand; }
+        const r0 = rk[seq[i]];
+        let same = true; for (let t = 1; t < L; t++) if (rk[seq[i + t]] !== r0) same = false;
+        if (!same) continue;
+        const a = P(i - 1), b = P(i + L), f = seq[i], l = seq[i + L - 1];
+        const gain = d(a, f) + d(l, b) - d(a, b);                               // taking the piece out
+        const rest = [...seq.slice(0, i), ...seq.slice(i + L)], R = k => k < 0 ? s : k >= rest.length ? e : rest[k];
+        let bestD = -1e-6, bestK = -1, bestRev = false;
+        for (let k = 0; k <= rest.length; k++) {                                 // put it back between R(k-1) and R(k)
+          const x = R(k - 1), y = R(k);
+          if ((k > 0 && rk[x] > r0) || (k < rest.length && rk[y] < r0)) continue;
+          const base = d(x, y);
+          for (const rev of [false, true]) {
+            if (k === i && !rev) continue;
+            const add = rev ? d(x, l) + d(f, y) - base : d(x, f) + d(l, y) - base;
+            if (add - gain < bestD) { bestD = add - gain; bestK = k; bestRev = rev; }
+          }
         }
-        if (bestSeq) { seq.splice(0, n, ...bestSeq); changed = true; }
+        if (bestK >= 0) { const sg = seq.slice(i, i + L); if (bestRev) sg.reverse(); seq.splice(0, n, ...rest.slice(0, bestK), ...sg, ...rest.slice(bestK)); changed = true; }
       }
     }
     return seq;
@@ -2289,7 +2303,7 @@ function renderProgress() {
 // ---------- map setup: one step per screen ----------
 // On a phone the map fills the screen and each step sits in a short deck under it: a line of what to do, the step's
 // own buttons, and a Back / Next bar that never scrolls away. Lists and rarely used tools open on demand.
-const STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['doors', 'Doors'], ['sections', 'Sections'], ['displays', 'Displays'], ['save', 'Finish']];
+const STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['doors', 'Doors'], ['displays', 'Displays'], ['sections', 'Sections'], ['save', 'Finish']];
 function deckHead(title, status, help) {
   const k = STEPS.findIndex(s => s[0] === state.step);
   return el('div', { cls: 'deckhead' },
@@ -2440,10 +2454,66 @@ function panelDoors() {
   return out;
 }
 
-function sectionRuns() { return state.marks.blocks.filter(b => b.axis === 'h' || b.axis === 'v'); }
-function showBlock(b) {
-  state.sel.block = b.id; state.sel.shown = b.id;
-  const r = blockRect(b); if (!r) return;
+// The typical step from one shelf to the next: the yardstick for spacing sections and for "long enough to ask about"
+function shelfPitch() {
+  const steps = [];
+  for (const b of state.marks.blocks) if (b.shelves && (b.axis === 'h' || b.axis === 'v')) {
+    const cs = b.codes.filter(c => b.shelves[c]);
+    for (let i = 1; i < cs.length; i++) { const r1 = b.shelves[cs[i - 1]], r2 = b.shelves[cs[i]]; steps.push(b.axis === 'h' ? Math.abs((r1[1] + r1[3]) - (r2[1] + r2[3])) / 2 : Math.abs((r1[0] + r1[2]) - (r2[0] + r2[2])) / 2); }
+  }
+  steps.sort((a, b) => a - b);
+  return steps.length ? steps[steps.length >> 1] : 80;
+}
+// Walmart shelf sections are 4 feet wide, and full-length aisles sit about 11.5 feet apart centre to centre (a 4-foot
+// double-sided shelf plus a 7 to 8 foot aisle), so one section is about 0.35 of the step between neighbouring long shelves.
+// Checked against the app's own item pin: Logan A14 section 10 sits 63% along from the section 1 end, about 15 sections.
+// Departments space their aisles differently, so a group with its own neighbours is measured on its own.
+function groupSteps(b) {
+  const cs = b.codes.filter(c => b.shelves && b.shelves[c]), out = [];
+  for (let i = 1; i < cs.length; i++) { const r1 = b.shelves[cs[i - 1]], r2 = b.shelves[cs[i]]; out.push(b.axis === 'h' ? Math.abs((r1[1] + r1[3]) - (r2[1] + r2[3])) / 2 : Math.abs((r1[0] + r1[2]) - (r2[0] + r2[2])) / 2); }
+  return out.sort((a, c) => a - c);
+}
+function sectionPx(b) {
+  if (b && (b.axis === 'h' || b.axis === 'v') && b.codes.length >= 3) { const st = groupSteps(b); if (st.length >= 2) return Math.max(6, 0.35 * st[st.length >> 1]); }
+  const steps = [];
+  for (const b of state.marks.blocks) if (b.shelves && (b.axis === 'h' || b.axis === 'v') && b.codes.length >= 4) {
+    const cs = b.codes.filter(c => b.shelves[c]);
+    for (let i = 1; i < cs.length; i++) { const r1 = b.shelves[cs[i - 1]], r2 = b.shelves[cs[i]]; steps.push(b.axis === 'h' ? Math.abs((r1[1] + r1[3]) - (r2[1] + r2[3])) / 2 : Math.abs((r1[0] + r1[2]) - (r2[0] + r2[2])) / 2); }
+  }
+  steps.sort((a, b) => a - b);
+  return Math.max(6, 0.35 * (steps.length ? steps[steps.length >> 1] : shelfPitch()));
+}
+// Fixtures shorter than this many shelf-to-shelf steps (little squares, single pallets, small produce tables) only
+// hold a section or two, so they aren't worth a "which end is section 1" answer: their items go to the middle.
+const ASK_LEN = 1.5;
+function groupLen(b) { const rs = Object.values(b.shelves || {}); return rs.length ? Math.max(...rs.map(r => Math.max(r[2] - r[0], r[3] - r[1]))) : 0; }
+// painted display areas that are long and narrow, so display 1 is at one end
+function zoneStrips(pitch = shelfPitch()) {
+  const z = state.marks.zones, out = [];
+  for (const [code, set] of Object.entries(z.cells)) {
+    if (!set || !set.size) continue;
+    let x0 = Infinity, x1 = -1, y0 = Infinity, y1 = -1;
+    for (const k of set) { const [i, j] = k.split(',').map(Number); if (i < x0) x0 = i; if (i > x1) x1 = i; if (j < y0) y0 = j; if (j > y1) y1 = j; }
+    const w = (x1 - x0 + 1) * z.cell, h = (y1 - y0 + 1) * z.cell, L = Math.max(w, h);
+    if (L >= ASK_LEN * pitch && L >= 2 * Math.min(w, h)) out.push({ code, axis: w >= h ? 'h' : 'v', r: [x0 * z.cell, y0 * z.cell, (x1 + 1) * z.cell, (y1 + 1) * z.cell], len: L });
+  }
+  return out;
+}
+// everything the Sections step asks about: long shelf groups, then long painted display strips
+function sectionAsks() {
+  const m = state.marks, pitch = shelfPitch(), min = ASK_LEN * pitch;
+  const label = cs => cs.length === 1 ? cs[0] : `${cs[0]} to ${cs[cs.length - 1]}`;
+  const shelves = m.blocks.filter(b => groupLen(b) >= min).map(b => ({ kind: 'shelf', id: b.id, b, axis: b.axis === 'h' || b.axis === 'v' ? b.axis : null, name: label(b.codes), n: b.codes.length,
+    get start() { return b.start; }, set start(v) { b.start = v; } }));
+  const zones = zoneStrips(pitch).map(zs => ({ kind: 'zone', id: 'zone:' + zs.code, code: zs.code, axis: zs.axis, r: zs.r, name: `${zs.code} displays`,
+    get start() { return (m.zoneStart || {})[zs.code] || null; },
+    set start(v) { m.zoneStart = { ...(m.zoneStart || {}) }; if (v) m.zoneStart[zs.code] = v; else delete m.zoneStart[zs.code]; } }));
+  return [...shelves, ...zones];
+}
+function sectionRuns() { return sectionAsks(); }
+function showBlock(a) {
+  state.sel.block = a.id; state.sel.shown = a.id;
+  const r = a.kind === 'zone' ? a.r : blockRect(a.b || a); if (!r) return;
   const box = viewer.getBoundingClientRect(), sc = Math.min(0.6, 0.75 * Math.min(box.width / Math.max(40, r[2] - r[0]), box.height / Math.max(40, r[3] - r[1])));
   centerOn((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, sc);
 }
@@ -2452,47 +2522,47 @@ function panelSections() {
   if (state.map && m.codes.length && (m.blocksV !== BLOCKS_V || m.blocksSig !== blockSig(m.codes))) {   // codes placed or moved since grouping
     try { const r = regroup(); if (r.had) state.regrouped = state.regrouped || r; scheduleSave(); } catch (e) { /* keep the old groups */ }
   }
-  const runs = sectionRuns(), small = m.blocks.filter(b => !(b.axis === 'h' || b.axis === 'v'));
-  const answered = runs.filter(b => b.start).length;
-  let cur = runs.find(b => b.id === state.sel.block) || runs.find(b => !b.start) || null;
+  const asks = sectionAsks(), min = ASK_LEN * shelfPitch(), small = m.blocks.filter(b => groupLen(b) < min);
+  const answered = asks.filter(a => a.start).length;
+  let cur = asks.find(a => a.id === state.sel.block) || asks.find(a => !a.start) || null;
   if (cur && state.sel.shown !== cur.id) requestAnimationFrame(() => showBlock(cur));
-  const nextOpen = from => { const i = runs.indexOf(from); return [...runs.slice(i + 1), ...runs.slice(0, i)].find(b => !b.start && b !== from) || null; };
-  const goTo = b => { if (b) showBlock(b); else { state.sel.block = null; state.sel.shown = null; } renderPanel(); draw(); };
-  const out = [deckHead('Sections', `${answered} of ${runs.length} groups`, 'setup')];
+  const nextOpen = from => { const i = asks.indexOf(from); return [...asks.slice(i + 1), ...asks.slice(0, i)].find(a => !a.start && a !== from) || null; };
+  const goTo = a => { if (a) showBlock(a); else { state.sel.block = null; state.sel.shown = null; } renderPanel(); draw(); };
+  const out = [deckHead('Sections', `${answered} of ${asks.length} answered`, 'setup')];
   if (state.regrouped) {
-    const r = state.regrouped, left = runs.filter(b => !b.start).length;
+    const r = state.regrouped, left = asks.filter(a => !a.start).length;
     out.push(el('div', { cls: 'card tight' }, el('p', { text: `Shelf outlines were measured again, more accurately. ${r.kept} group${r.kept === 1 ? '' : 's'} kept your earlier answer; ${left} still need${left === 1 ? 's' : ''} one.` }),
       el('button', { cls: 'btn alt small', text: 'Got it', on: { click: () => { state.regrouped = null; renderPanel(); } } })));
   }
-  const ends = b => b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : [['top', 'Top end'], ['bottom', 'Bottom end']];
-  const set = (b, v) => { pushUndo(); const was = b.start; b.start = v; afterChange(); if (!was) goTo(nextOpen(b) || b); };
+  const ends = a => a.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : a.axis === 'v' ? [['top', 'Top end'], ['bottom', 'Bottom end']]
+    : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
+  const set = (a, v) => { pushUndo(); const was = a.start; a.start = v; afterChange(); if (!was) goTo(nextOpen(a) || a); };
   if (cur) {
-    const n = cur.codes.length, name = n === 1 ? cur.codes[0] : `${cur.codes[0]} to ${cur.codes[n - 1]}`;
+    const what = cur.kind === 'zone' ? `painted strip running ${cur.axis === 'h' ? 'left to right' : 'up and down'}. Which end is ${cur.code}1?`
+      : `${cur.n} shel${cur.n === 1 ? 'f' : 'ves'} running ${cur.axis === 'h' ? 'left to right' : cur.axis === 'v' ? 'up and down' : 'at an angle'}. Which end is section 1?`;
     const turn = () => {
       pushUndo();
-      const to = cur.axis === 'h' ? 'v' : 'h', first = cur.codes[0];
-      m.turn = { ...(m.turn || {}) }; for (const c of cur.codes) m.turn[c] = to;
+      const to = cur.axis === 'h' ? 'v' : 'h', first = cur.b.codes[0];
+      m.turn = { ...(m.turn || {}) }; for (const c of cur.b.codes) m.turn[c] = to;
       regroup();
       const nb = m.blocks.find(x => x.codes.includes(first)); state.sel.block = nb ? nb.id : null; state.sel.shown = null;
       afterChange();
     };
     out.push(el('div', { cls: 'card tight current' },
-      el('p', {}, el('b', { text: name }), ` · ${n} shel${n === 1 ? 'f' : 'ves'} running ${cur.axis === 'h' ? 'left to right' : 'up and down'}${cur.start ? '' : ''}. Which end is section 1?`),
-      el('div', { cls: 'chips big' }, ...ends(cur).map(([v, t]) => el('button', { cls: 'chip', 'aria-pressed': String(cur.start === v), text: t, on: { click: () => set(cur, v) } }))),
+      el('p', {}, el('b', { text: cur.name }), ' · ' + what),
+      el('div', { cls: 'chips big' + (cur.axis ? '' : ' four') }, ...ends(cur).map(([v, t]) => el('button', { cls: 'chip', 'aria-pressed': String(cur.start === v), text: t, on: { click: () => set(cur, v) } }))),
       el('div', { cls: 'links' },
         el('button', { cls: 'linkbtn', text: 'Skip', on: { click: () => goTo(nextOpen(cur)) } }),
         el('button', { cls: 'linkbtn', text: 'Answer the rest', on: { click: e => { const d = e.target.closest('.panel').querySelector('details.more'); if (d) { d.open = true; d.scrollIntoView({ block: 'nearest' }); } } } }),
-        el('button', { cls: 'linkbtn', text: cur.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }))));
-  } else out.push(el('p', { text: runs.length ? 'Every group has an answer. To change one, open More below and tap the group.' : 'No shelf groups found yet. Place more aisle codes first.' }));
-  const bulk = (axis, st) => { pushUndo(); let k = 0; for (const b of runs) if (!b.start && b.axis === axis) { b.start = st; k++; } flash(k ? `Set ${k} group${k === 1 ? '' : 's'}` : 'Nothing left to set'); state.sel.block = null; state.sel.shown = null; afterChange(); };
-  const tips = el('p', { cls: 'note', text: "Not sure? Look up an item from that shelf in the Walmart app: its section number and pin show which end is low. Left, right, top and bottom are as the map shows on screen." });
-  const extra = [tips];
-  if (runs.some(b => !b.start)) extra.push(el('b', { text: 'Answer all the rest at once' }),
-    el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Left-right shelves' }), el('button', { cls: 'chip', text: 'Left', on: { click: () => bulk('h', 'left') } }), el('button', { cls: 'chip', text: 'Right', on: { click: () => bulk('h', 'right') } })),
-    el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Up-down shelves' }), el('button', { cls: 'chip', text: 'Top', on: { click: () => bulk('v', 'top') } }), el('button', { cls: 'chip', text: 'Bottom', on: { click: () => bulk('v', 'bottom') } })));
-  const list = el('div', { cls: 'chips' }, ...runs.map(b => el('button', { cls: 'chip', 'aria-pressed': String(b === cur), on: { click: () => goTo(b) } },
-    b.codes.length === 1 ? b.codes[0] : `${b.codes[0]}–${b.codes[b.codes.length - 1]}`, el('span', { cls: 'tag', text: b.start ? b.start : '?' }))));
-  extra.push(el('b', { text: 'All groups' }), list);
+        cur.kind === 'shelf' && cur.axis ? el('button', { cls: 'linkbtn', text: cur.axis === 'h' ? 'They run up and down' : 'They run left to right', on: { click: turn } }) : null)));
+  } else out.push(el('p', { text: asks.length ? 'Every shelf group and display strip has an answer. To change one, open More below and tap it.' : 'No shelf groups found yet. Place more aisle codes first.' }));
+  const bulk = (axis, st) => { pushUndo(); let k = 0; for (const a of asks) if (!a.start && a.axis === axis) { a.start = st; k++; } flash(k ? `Set ${k}` : 'Nothing left to set'); state.sel.block = null; state.sel.shown = null; afterChange(); };
+  const extra = [el('p', { cls: 'note', text: "Only aisles and longer fixtures are asked about; small squares, single pallets and small produce tables hold a section or two, so their items go to the middle. Not sure which end? Look up an item from that shelf in the Walmart app: its section number and pin show which end is low." })];
+  if (asks.some(a => !a.start)) extra.push(el('b', { text: 'Answer all the rest at once' }),
+    el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Left-right ones' }), el('button', { cls: 'chip', text: 'Left', on: { click: () => bulk('h', 'left') } }), el('button', { cls: 'chip', text: 'Right', on: { click: () => bulk('h', 'right') } })),
+    el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Up-down ones' }), el('button', { cls: 'chip', text: 'Top', on: { click: () => bulk('v', 'top') } }), el('button', { cls: 'chip', text: 'Bottom', on: { click: () => bulk('v', 'bottom') } })));
+  extra.push(el('b', { text: 'All of them' }), el('div', { cls: 'chips' }, ...asks.map(a => el('button', { cls: 'chip', 'aria-pressed': String(a === cur), on: { click: () => goTo(a) } },
+    a.kind === 'zone' ? a.code + ' displays' : a.b.codes.length === 1 ? a.b.codes[0] : `${a.b.codes[0]}–${a.b.codes[a.b.codes.length - 1]}`, el('span', { cls: 'tag', text: a.start || '?' })))));
   if (small.length) {
     const sl = el('ul', { cls: 'list' });
     for (const b of small) {
@@ -2505,10 +2575,10 @@ function panelSections() {
           setMode('shelfbox', { fixCode: c });
         } } })) : [])));
     }
-    extra.push(el('b', { text: `Small boxes and unclear spots (${small.length}, optional)` }), sl);
+    extra.push(el('b', { text: `Small fixtures (${small.length}, optional)` }), sl);
   }
-  out.push(more('More: answer the rest, all groups', ...extra));
-  out.push(deckFoot(null, { label: answered === runs.length ? 'Looks good, next' : 'Next' }));
+  out.push(more('More: answer the rest, all of them', ...extra));
+  out.push(deckFoot(null, { label: answered === asks.length ? 'Looks good, next' : 'Next' }));
   return out;
 }
 
@@ -2516,7 +2586,7 @@ function panelDisplays() {
   const m = state.marks, z = m.zones, codes = [...new Set([...ZONES.map(x => x[0]), ...Object.keys(z.cells), ...Object.keys(m.lines)])];
   const painted = Object.values(z.cells).filter(s => s.size).length;
   const out = [deckHead('Display zones', 'optional', 'setup'),
-    el('p', { text: 'Spark lists some items under codes like GR1 or FT2: displays that move around. Pick one, then paint roughly where it usually sits.' })];
+    el('p', { text: 'Spark lists some items under codes like GR1 or FT2: displays that move around. Pick one, then paint where those displays sit. Paint a row of them as a strip and the next step asks which end is number 1.' })];
   out.push(el('div', { cls: 'chips scroll' }, ...codes.map(c => {
     const info = ZONES.find(x => x[0] === c), n = (z.cells[c] && z.cells[c].size) || 0;
     return el('button', { cls: 'chip', 'aria-pressed': String(state.sel.zone === c), on: { click: () => { state.sel.zone = c; if (state.mode === 'pan') setMode('paint'); else { renderPanel(); renderHint(); } } } },
@@ -2556,7 +2626,7 @@ function panelSave() {
   out.push(el('ul', { cls: 'checks' },
     line(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All codes placed', 'codes'),
     line(m.doors.length > 0, m.doors.length ? `${m.doors.length} door${m.doors.length === 1 ? '' : 's'}` : 'No doors marked', 'doors'),
-    line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} shelf groups answered`, 'sections')));
+    line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} section ends answered`, 'sections')));
   out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Share map file (backup)', on: { click: () => shareOpenMap() } }),
     el('button', { cls: 'btn alt small', text: 'Save picture', on: { click: exportPng } })));
   out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
@@ -2612,7 +2682,7 @@ function serialize(withImage) {
     blocks: m.blocks.map(b => ({ id: b.id, prefix: b.prefix, codes: b.codes, axis: b.axis, start: b.start, ...(b.shelves ? { shelves: b.shelves } : {}) })),
     blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
-    lines: m.lines,
+    lines: m.lines, zoneStart: m.zoneStart || {},
     ...(withImage ? { mapImage: withImage } : {}),
   };
 }
@@ -2628,6 +2698,7 @@ function deserialize(d) {
     blocksV: Number(d.blocksV) || 1, blocksSig: String(d.blocksSig || ''), turn: Object.fromEntries(Object.entries(d.turn || {}).filter(([, o]) => o === 'h' || o === 'v')),
     shelfFix: Object.fromEntries(Object.entries(d.shelfFix || {}).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])),
     zones: d.zones || { cell: 36, cells: {} }, lines: d.lines || {},
+    zoneStart: Object.fromEntries(Object.entries(d.zoneStart || {}).filter(([, v]) => ['left', 'right', 'top', 'bottom'].includes(v)).map(([k, v]) => [String(k), v])),
   });
   return marks;
 }
@@ -2933,8 +3004,8 @@ function pageHelp() {
       step(1, 'Screenshots', ['Choose your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on.', 'If it warns that part of the store may be missing, tap Show me. If that part really is missing, tap Add a screenshot. If your screenshots do cover the whole store, tap Looks good and carry on.']),
       step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.'], 'clip-codes', 'Placing a missed aisle code on the map'),
       step(3, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
-      step(4, 'Sections', ['The app outlines one group of shelves at a time. Tap the end where section 1 is and it moves to the next group. Skip any group you never shop.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right group, or every up-down group, in one tap."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
-      step(5, 'Display zones', 'Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint roughly where that kind usually sits. This step is optional, but it keeps those items off the Unplaced list.', 'clip-displays', 'Painting a display zone'),
+      step(4, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
+      step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
       step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
 
     sec('order', 'Taking the order screenshots',
@@ -3022,7 +3093,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3039,5 +3110,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { offline, warmOffline, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { offline, warmOffline, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
