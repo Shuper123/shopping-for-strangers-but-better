@@ -218,3 +218,7 @@ details summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;alig
 .help .step h3 .n{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:14px;background:var(--accent);color:#fff;font-size:14px}
 .fine{font-size:13px;color:var(--mute)}
 .help p b{color:var(--ink)}
+
+[hidden]{display:none!important}
+.note-card{background:var(--panel);border-style:dashed}
+.note-card p{margin:0;font-size:14px;color:var(--mute)}
