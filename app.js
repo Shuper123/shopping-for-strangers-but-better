@@ -2722,16 +2722,40 @@ function notHere(st) {
     el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } }));
   dlg.classList.add('on');
 }
+// The next-stop bar. In split screen beside Spark it is often all that shows (a sliver), so it carries everything
+// needed to walk on: which stop of how many, the aisle and section in big type, who each item is for, a check button
+// and a way to take the last check back. With more height there's also the stop after it and a Show on map button.
+const svgIcon = d => { const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true'); path.setAttribute('d', d);
+  path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '2'); path.setAttribute('stroke-linejoin', 'round');
+  svg.append(path); return svg; };
 function renderNextbar() {
   const nb = $('#nextbar'); nb.replaceChildren();
   const r = state.tab === 'shop' && state.map && state.order.result; if (!r) return;
-  const k = r.stops.findIndex(x => !stopDone(x));
-  if (k < 0) { nb.append(el('span', { cls: 'what' }, el('b', { text: 'All done' }), el('span', { text: `Head to ${r.endName}.` }))); return; }
-  const st = r.stops[k], names = st.items.map(p => (p.it.letter ? p.it.letter + ': ' : '') + (p.it.name || p.code));
-  nb.append(el('span', { cls: 'num', text: String(k + 1) }),
-    el('span', { cls: 'what' }, el('b', { text: stopWhere(st) }), el('span', { text: names[0].length > 60 ? names[0].slice(0, 58) + '…' : names[0] }), names.length > 1 ? el('span', { cls: 'note', text: `and ${names.length - 1} more here` }) : null),
-    el('button', { cls: 'btn alt small', text: 'Show', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
-    el('button', { cls: 'btn go small', text: 'Got it', on: { click: () => markStop(st, true) } }));
+  const k = r.stops.findIndex(x => !stopDone(x)), n = r.stops.length, doneN = r.stops.filter(stopDone).length;
+  const o = state.order, lastDone = () => {        // the stop checked off most recently
+    let best = null, bt = 0;
+    for (const st of r.stops) for (const p of st.items) { const t = o.done[p.it.id]; if (t > bt) { bt = t; best = st; } }
+    return best;
+  };
+  const undo = doneN ? el('button', { cls: 'iconbtn undo', 'aria-label': 'Undo the last check', title: 'Undo the last check', on: { click: () => { const st = lastDone(); if (st) markStop(st, false); } } },
+    el('span', { 'aria-hidden': 'true', text: '↶' })) : null;
+  const prog = el('span', { cls: 'prog', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * doneN / n)}%` }));
+  if (k < 0) { nb.append(prog, el('span', { cls: 'what' }, el('b', { text: 'All done' }), el('span', { cls: 'items1', text: `Head to ${r.endName}.` })), undo); return; }
+  const st = r.stops[k], after = r.stops.slice(k + 1).find(x => !stopDone(x));
+  const item = p => el('span', { cls: 'it1' }, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
+    el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null);
+  const sec = st.items.every(p => p.it.sec === st.items[0].it.sec) ? st.items[0].it.sec : null;
+  nb.append(prog,
+    el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
+    el('span', { cls: 'what' },
+      el('span', { cls: 'where' }, el('b', { text: st.items[0].code }), sec != null ? el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` }) : null),
+      el('span', { cls: 'items1' }, item(st.items[0]), st.items.length > 1 ? el('span', { cls: 'more', text: `+${st.items.length - 1} more` }) : null),
+      after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null),
+    undo,
+    el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } },
+      svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z')),
+    el('button', { cls: 'btn go gotit', text: st.items.length > 1 ? `Got all ${st.items.length}` : 'Got it', on: { click: () => markStop(st, true) } }));
 }
 // One note per kind of problem on a stop, with its sections listed together ("sections 22, 29 and 19 don't fit ...")
 function stopNotes(st) {
@@ -4195,7 +4219,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.9.2';
+const APP_VERSION = '1.10.0';
 loadSettings();
 state.order = blankOrder();
 {
