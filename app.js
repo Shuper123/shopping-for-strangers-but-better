@@ -31,7 +31,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { kind: '', codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {} };
+  return { kind: '', codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {} };
 }
 
 // ---------- small helpers ----------
@@ -1296,6 +1296,12 @@ function render() {
       g.lineWidth = 4 / v.s; g.fillRect(br[0], br[1], br[2] - br[0], br[3] - br[1]); g.strokeRect(br[0], br[1], br[2] - br[0], br[3] - br[1]);
     }
   }
+  if (st === 'backs' && state.sel.back) {             // the odd aisle's shelf in gold, the even one's own shelf in green
+    const pr = backPairs().find(x => x.even === state.sel.back), er = pr && shelfRectOf(pr.even);
+    g.lineWidth = 3 / v.s;
+    if (pr) { g.strokeStyle = '#d29922'; g.fillStyle = 'rgba(210,153,34,.18)'; g.fillRect(pr.r[0], pr.r[1], pr.r[2] - pr.r[0], pr.r[3] - pr.r[1]); g.strokeRect(pr.r[0], pr.r[1], pr.r[2] - pr.r[0], pr.r[3] - pr.r[1]); }
+    if (er) { g.strokeStyle = '#137a52'; g.fillStyle = 'rgba(19,122,82,.2)'; g.fillRect(er[0], er[1], er[2] - er[0], er[3] - er[1]); g.strokeRect(er[0], er[1], er[2] - er[0], er[3] - er[1]); }
+  }
   const route = st === 'shop' && state.order.result;
   if (route) {                                       // the walk, under the stop numbers
     g.lineJoin = 'round'; g.lineCap = 'round';
@@ -1477,12 +1483,19 @@ const endPointer = e => {
       const r = gesture.box.r;
       if (r[2] - r[0] > 8 && r[3] - r[1] > 8) {
         if (state.mode === 'shelfbox') {
-          const c = state.sel.fixCode, m = state.marks;
+          const c = state.sel.fixCode, m = state.marks, backs = state.step === 'backs';
           m.shelfFix = { ...(m.shelfFix || {}), [c]: r.map(v => Math.round(v)) };
           if (m.turn) delete m.turn[c];
+          if (backs) {                               // an even aisle of its own: its label goes at one end of what you drew
+            const H = r[2] - r[0] >= r[3] - r[1];
+            if (!codeOf(c)) m.codes.push({ c, x: Math.round(H ? r[0] + 4 : (r[0] + r[2]) / 2), y: Math.round(H ? (r[1] + r[3]) / 2 : r[1] + 4), st: 'u' });
+            m.review = m.review.filter(x => x !== c);
+            m.backs = { ...(m.backs || {}), [c]: 'own' };
+          }
           regroup();
           const nb = m.blocks.find(b => b.codes.includes(c)); state.sel.block = nb ? nb.id : null;
           gesture.box = null; setMode('pan'); afterChange();
+          if (backs) askEnd(nb, c, () => { state.sel.back = nextBack(c); state.sel.shownBack = null; renderPanel(); draw(); });
         } else { state.marks.checkouts.push(r.map(v => Math.round(v))); afterChange(); }
       }
       else state.undo.pop();
@@ -1639,7 +1652,8 @@ function go(step) {
   if (state.mode !== 'pan') setMode('pan', { place: null, queue: false });
   if (state.tab !== 'maps') { state.tab = 'maps'; try { history.replaceState(null, '', '#maps'); } catch (e) { /* no matter */ } }
   renderAll();
-  if (state.map && step !== 'sections') requestAnimationFrame(fit);
+  if (state.map && step !== 'sections' && step !== 'backs') requestAnimationFrame(fit);
+  if (step === 'backs') state.sel.shownBack = null;          // show the one it's on
   if (step === 'doors' && state.map) setMode('door');
 }
 function renderSteps() {
@@ -2373,6 +2387,7 @@ function placeItems(items) {
     if (learned) { pt = learned; how = 'where you found it before'; }
     else if (!code || !p) why = 'No aisle';
     else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
+    else if (!sams && n % 2 === 0 && (m.backs || {})[code] === 'own' && !byCode.has(code)) why = `${code} isn't on the map yet`;
     else if (sams) { const r = samsSpot(labels, code, it.sec); if (r.pt) { pt = r.pt; how = r.how; } else why = `${code} isn't on this map`; }
     else {
       const shelfCode = keyOf(code, p, n), r = byCode.get(shelfCode), b = blockOf.get(shelfCode), own = shelfCode === code && n % 2 === 0;
@@ -2408,7 +2423,7 @@ function placeItems(items) {
       } else if (r) {                         // a small box or display: anywhere beside it
         let box = r;
         const secs = new Set(items.filter(x => { const c = fixCode(x.code); return pre(c) === p && validCode(c) && (num(c) % 2 ? num(c) : num(c) - 1) === (n % 2 ? n : n - 1) && x.sec < 100; }).map(x => x.sec));
-        if (secs.size > 1) how = `its shelf isn't measured, so every section is at its label. In step 4, use "Draw the shelf for ${shelfCode}" to fix that`;
+        if (secs.size > 1) how = `its shelf isn't measured, so every section is at its label. In Maps, under Codes, tap ${shelfCode} and use Draw its shelf to fix that`;
         if (n % 2 === 0) { const nx = byCode.get(p + (n + 1)); if (nx) box = [Math.min(r[0], nx[0]), Math.min(r[1], nx[1]), Math.max(r[2], nx[2]), Math.max(r[3], nx[3])]; }
         pt = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
       } else if (m.zones.cells[p] && m.zones.cells[p].size) {     // a pallet or display area you painted
@@ -2532,7 +2547,7 @@ function reroute() {
 }
 async function findRoute({ from = null } = {}) {
   const o = state.order, m = state.marks;
-  if (!m.doors.length) { o.note = 'This map needs a door to start from. Mark doors under Maps, step 3.'; renderPanel(); return; }
+  if (!m.doors.length) { o.note = 'This map needs a door to start from. Mark doors in Maps, under Doors.'; renderPanel(); return; }
   const prev = o.result;
   o.busy = 'Measuring the floor'; o.note = ''; o.result = null; renderPanel(); await tick();
   try {
@@ -2627,7 +2642,7 @@ function startFix(items, kind) { state.sel.fixIds = items.map(it => it.id); stat
 // The map labels odd numbers only, so an even aisle adds the odd shelf it's the back of.
 function addAisleFrom(it) {
   const code = fixCode(it.code), p = pre(code), n = num(code);
-  state.sel.addCode = isSams() ? code : p + (n % 2 ? n : n - 1); state.sel.addFor = code;
+  state.sel.addCode = isSams() || (state.marks.backs || {})[code] === 'own' ? code : p + (n % 2 ? n : n - 1); state.sel.addFor = code;
   startFix([it], 'aisle');
 }
 function addCodeAt(c, pt) {
@@ -2645,7 +2660,7 @@ function askEnd(b, c, after) {
   const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
   const ends = b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : b.axis === 'v' ? [['top', 'Top end'], ['bottom', 'Bottom end']] : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
   const done = v => { dlg.classList.remove('on'); if (v) { pushUndo(); b.start = v; scheduleSave(); } if (after) after(); };
-  body.replaceChildren(el('h3', { text: `Which end of ${c} is section 1?` }), el('p', { text: 'As the map shows it on screen. Not sure? Skip it; you can answer it later in Maps, step 5.' }),
+  body.replaceChildren(el('h3', { text: `Which end of ${c} is section 1?` }), el('p', { text: 'As the map shows it on screen. Not sure? Skip it; you can answer it later in Maps, under Sections.' }),
     el('div', { cls: 'chips big' + (b.axis === 'h' || b.axis === 'v' ? '' : ' four') }, ...ends.map(([v, t]) => el('button', { cls: 'chip', text: t, on: { click: () => done(v) } }))),
     el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Skip', on: { click: () => done(null) } })));
   dlg.classList.add('on');
@@ -2656,6 +2671,7 @@ function foundHere(pt) {
   if (!its.length) return;
   if (state.sel.fixKind === 'aisle') {
     const c = state.sel.addCode, b = addCodeAt(c, pt);
+    if (!isSams() && num(c) % 2 === 0) m.backs = { ...(m.backs || {}), [c]: 'own' };      // tapped where it is: a shelf of its own
     flash(`${c} is on the map now`);
     saveOrder();
     askEnd(b, c, () => { if (o.result) reroute(); else renderPanel(); });
@@ -2855,7 +2871,7 @@ async function useSampleOrder() {
 function renderPanel() {
   const k = viewKind();
   if (k === 'page') { renderPage(); return; }
-  const f = k === 'work' ? panelShop : { map: panelMap, codes: panelCodes, doors: panelDoors, sections: panelSections, displays: panelDisplays, save: panelSave }[state.step];
+  const f = k === 'work' ? panelShop : { map: panelMap, codes: panelCodes, backs: panelBacks, doors: panelDoors, sections: panelSections, displays: panelDisplays, save: panelSave }[state.step];
   panel.replaceChildren(...f().filter(Boolean));
   $('#undoBtn').disabled = !state.undo.length;
   { const b = $('#dotsBtn'), st = state.tab === 'maps' && state.editing ? state.step : ''; b.hidden = !(st === 'map' || st === 'codes' || st === 'sections'); b.setAttribute('aria-pressed', String(state.showDots)); }
@@ -2871,9 +2887,10 @@ function renderProgress() {
 // ---------- map setup: one step per screen ----------
 // On a phone the map fills the screen and each step sits in a short deck under it: a line of what to do, the step's
 // own buttons, and a Back / Next bar that never scrolls away. Lists and rarely used tools open on demand.
-const ALL_STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['doors', 'Doors'], ['displays', 'Displays'], ['sections', 'Sections'], ['save', 'Finish']];
-// A Sam's Club map labels every section where it is, so it has no displays to paint and no section 1 ends to find
-const stepList = () => isSams() ? ALL_STEPS.filter(s => s[0] !== 'displays' && s[0] !== 'sections') : ALL_STEPS;
+const ALL_STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['backs', 'Even aisles'], ['doors', 'Doors'], ['displays', 'Displays'], ['sections', 'Sections'], ['save', 'Finish']];
+// A Sam's Club map labels every section and both sides of every row, so it has no even aisles to check, no displays
+// to paint and no section 1 ends to find
+const stepList = () => isSams() ? ALL_STEPS.filter(s => !['backs', 'displays', 'sections'].includes(s[0])) : ALL_STEPS;
 function deckHead(title, status, help) {
   const steps = stepList(), k = steps.findIndex(s => s[0] === state.step);
   return el('div', { cls: 'deckhead' },
@@ -3015,6 +3032,7 @@ function panelCodes() {
           pushUndo(); m.shelfFix = { ...(m.shelfFix || {}), [code]: c.r.map(Math.round) };
           addCodeAt(code, c.end);
         } else addCodeAt(code, { x: (c.r[0] + c.r[2]) / 2, y: (c.r[1] + c.r[3]) / 2 });
+        if (code === v && k % 2 === 0) m.backs = { ...(m.backs || {}), [code]: 'own' };
         flash(code === v && k % 2 === 0 ? `${code} added as its own shelf (not the back of ${odd})` : `${code} added${code !== v ? ` (${v} is its back)` : ''}`);
         const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5);
         afterChange();
@@ -3390,6 +3408,110 @@ function sectionAsks() {
   return [...shelves, ...zones];
 }
 function sectionRuns() { return sectionAsks(); }
+
+// ---------- even aisles: the back of the odd one, or a shelf of their own ----------
+// A Walmart map labels odd aisles only. An even aisle is usually the other side of the odd one before it (A2 behind
+// A1), but not always: a shelf along the outside wall has no back, and cooler stations (AC) stand on their own. Setup
+// asks only about those: an even aisle behind a wall shelf or in the AC run. Every other one is taken as the back of
+// its odd one, and one that turns out not to be can be typed in and drawn.
+function shelfRectOf(code) { for (const b of state.marks.blocks) if (b.shelves && b.shelves[code]) return b.shelves[code]; return null; }
+function onWall(r) {                               // the outside of the store right behind one long side of a shelf
+  const O = outsideCells(), f = O.f, reach = 1.2 * shelfPitch(), H = r[2] - r[0] >= r[3] - r[1];
+  const out = (x, y) => { const i = Math.floor(x / f), j = Math.floor(y / f); return i >= 0 && j >= 0 && i < O.w && j < O.h && O.out[j * O.w + i] === 1; };
+  for (const side of [-1, 1]) {
+    let n = 0;
+    for (let k = 1; k <= 5; k++) {
+      const t = k / 6;
+      for (let d = 4; d <= reach; d += 4) {
+        const x = H ? r[0] + (r[2] - r[0]) * t : side < 0 ? r[0] - d : r[2] + d, y = H ? (side < 0 ? r[1] - d : r[3] + d) : r[1] + (r[3] - r[1]) * t;
+        if (out(x, y)) { n++; break; }
+      }
+    }
+    if (n >= 3) return true;
+  }
+  return false;
+}
+let backCache = null;
+function backPairs() {
+  const m = state.marks; if (!state.map || isSams()) return [];
+  const key = [state.store.id, m.blocksSig, m.codes.length, JSON.stringify(m.backs || {}), Object.keys(m.shelfFix || {}).length].join('|');
+  if (backCache && backCache.key === key) return backCache.list;
+  const list = [], seen = new Set();
+  for (const b of m.blocks) for (const [c, r] of Object.entries(b.shelves || {})) {
+    const p = pre(c), n = num(c);
+    if (!p || isNaN(n) || n % 2 === 0 || !validCode(c)) continue;
+    const even = p + (n + 1), ans = (m.backs || {})[even] || '';
+    if (seen.has(even) || (codeOf(even) && !ans)) continue;       // labelled on the map already: its own shelf
+    seen.add(even);
+    const wall = onWall(r);
+    list.push({ odd: c, even, r, ans, wall, ask: wall || p === 'AC' || !!ans });
+  }
+  list.sort((a, b) => pre(a.odd).localeCompare(pre(b.odd)) || num(a.odd) - num(b.odd));
+  backCache = { key, list };
+  return list;
+}
+function nextBack(after) {                         // the next one not yet answered, after this one, else from the top
+  const all = backPairs().filter(x => x.ask), i = all.findIndex(x => x.even === after);
+  const nx = all.slice(i + 1).find(x => !x.ans) || all.find(x => !x.ans);
+  return nx ? nx.even : null;
+}
+const BACK_TEXT = { back: 'On the back', own: 'Its own shelf', none: "Doesn't exist" };
+function panelBacks() {
+  const m = state.marks, every = backPairs(), all = every.filter(x => x.ask), left = all.filter(x => !x.ans);
+  const out = [deckHead('Even aisles', all.length ? `${all.length - left.length} of ${all.length} checked` : '', 'backs')];
+  if (!state.map) { out.push(el('p', { text: 'Build a map in step 1 first.' }), deckFoot()); return out; }
+  const typeIn = el('input', { type: 'text', placeholder: 'Like A12', 'aria-label': 'Even aisle that is somewhere else', autocapitalize: 'characters', size: 8 });
+  const typed = () => {
+    const v = typeIn.value.trim().toUpperCase(), x = every.find(y => y.even === v);
+    if (!x) { flash(validCode(v) && num(v) % 2 === 0 ? `${pre(v)}${num(v) - 1} isn't on the map: add it under Codes first` : 'Type an even aisle, like A12'); return; }
+    pushUndo(); m.backs = { ...(m.backs || {}), [v]: 'own' }; state.sel.back = v; state.sel.shownBack = null; afterChange();
+    if (!shelfRectOf(v)) setMode('shelfbox', { fixCode: v });
+  };
+  typeIn.addEventListener('keydown', e => { if (e.key === 'Enter') typed(); });
+  const typeRow = more('Another even aisle is somewhere else', el('p', { cls: 'note', text: 'Every even aisle not listed here is taken as the back of the odd one before it. If one is not, type it and drag a box over where it really is.' }),
+    el('div', { cls: 'row' }, typeIn, el('button', { cls: 'btn alt small', text: 'Draw it', on: { click: typed } })));
+  if (!all.length) { out.push(el('p', { text: 'No even aisle here sits behind a wall shelf or in a cooler station run, so each is taken as the back of the odd one before it.' }), typeRow, deckFoot()); return out; }
+  out.push(el('p', { cls: 'note', text: `These ${all.length} even aisles may not be the back of the odd one before them: their odd one runs along the outside wall, or they're cooler stations (AC). The rest are taken as the back.` }));
+  let cur = all.find(x => x.even === state.sel.back);
+  if (!cur && state.sel.back !== null) cur = left[0];
+  if (cur && state.sel.shownBack !== cur.even) {
+    state.sel.back = cur.even; state.sel.shownBack = cur.even;
+    const er = shelfRectOf(cur.even), r = er ? [Math.min(cur.r[0], er[0]), Math.min(cur.r[1], er[1]), Math.max(cur.r[2], er[2]), Math.max(cur.r[3], er[3])] : cur.r;
+    requestAnimationFrame(() => { showRect(r, 0.45); draw(); });
+  }
+  const answer = (x, v) => {
+    pushUndo();
+    if (v !== 'own' && x.ans === 'own') {           // it had a shelf of its own: take that off again
+      if (m.shelfFix) delete m.shelfFix[x.even];
+      m.codes = m.codes.filter(r => r.c !== x.even);
+      regroup();
+    }
+    m.backs = { ...(m.backs || {}), [x.even]: v };
+    if (v === 'own' && !shelfRectOf(x.even)) { afterChange(); setMode('shelfbox', { fixCode: x.even }); return; }
+    state.sel.back = nextBack(x.even); state.sel.shownBack = null; afterChange();
+  };
+  if (!cur && !left.length) out.push(el('p', {}, el('b', { text: 'Every even aisle is checked.' }), ' Open the list below to change one.'));
+  else if (!cur) out.push(el('p', {}, `${left.length} to check. `, el('button', { cls: 'linkbtn', text: 'Start', on: { click: () => { state.sel.back = left[0].even; state.sel.shownBack = null; renderPanel(); } } })));
+  else {
+    const drawn = !!shelfRectOf(cur.even);
+    out.push(el('div', { cls: 'card tight current' },
+      el('p', {}, el('b', { text: `Is ${cur.even} on the back of ${cur.odd}?` }), cur.ans ? el('span', { cls: 'tag', text: BACK_TEXT[cur.ans] + (cur.ans === 'own' && !drawn ? ', not drawn yet' : '') }) : null),
+      el('p', { cls: 'note', text: cur.wall ? `${cur.odd} (gold) runs along the outside wall, so it has no back. ${cur.even} is probably a shelf of its own somewhere else, or there's no ${cur.even}.` : pre(cur.odd) === 'AC' ? `AC aisles are cooler stations, which often stand on their own. ${cur.odd} is outlined in gold. If ${cur.even} is somewhere else, tap Its own shelf and drag a box over it.` : `${cur.odd} is outlined in gold. If ${cur.even} is somewhere else, tap Its own shelf and drag a box over where ${cur.even} really is.` }),
+      el('div', { cls: 'row' },
+        el('button', { cls: 'btn small' + (cur.ans === 'back' ? ' on' : ''), text: 'On the back', on: { click: () => answer(cur, 'back') } }),
+        el('button', { cls: 'btn small' + (cur.ans === 'own' ? ' on' : ''), text: 'Its own shelf', on: { click: () => answer(cur, 'own') } }),
+        el('button', { cls: 'btn alt small' + (cur.ans === 'none' ? ' on' : ''), text: `No ${cur.even}`, on: { click: () => answer(cur, 'none') } })),
+      cur.ans === 'own' ? el('div', { cls: 'links' }, el('button', { cls: 'linkbtn', text: drawn ? `Redraw ${cur.even}'s shelf` : `Draw ${cur.even}'s shelf`, on: { click: () => setMode('shelfbox', { fixCode: cur.even }) } })) : null,
+      el('div', { cls: 'links' },
+        el('button', { cls: 'linkbtn', text: 'Skip', on: { click: () => { const all2 = backPairs().filter(x => x.ask), i = all2.findIndex(x => x.even === cur.even), nx = all2.slice(i + 1).find(x => !x.ans); state.sel.back = nx ? nx.even : null; state.sel.shownBack = null; renderPanel(); draw(); } } }),
+        left.length > 1 ? el('button', { cls: 'linkbtn', text: `The other ${left.filter(x => x !== cur).length} unchecked are on the back`, on: { click: () => askDialog('Mark the rest as on the back?', `Every even aisle you haven't checked yet is taken as the back of the odd one before it. You can change any of them in the list.`, 'Mark them', () => { pushUndo(); const b2 = { ...(m.backs || {}) }; for (const x of left) if (x !== cur) b2[x.even] = 'back'; m.backs = b2; afterChange(); }, 'Cancel', 'btn') } }) : null)));
+  }
+  out.push(more(`All ${all.length} to check`, el('ul', { cls: 'list backlist' }, ...all.map(x => el('li', {},
+    el('button', { cls: 'linkbtn', text: `${x.even}`, on: { click: () => { state.sel.back = x.even; state.sel.shownBack = null; renderPanel(); } } }),
+    el('span', { cls: 'grow', text: ` ${x.ans ? BACK_TEXT[x.ans] : 'Not checked'}${x.ans === 'own' && !shelfRectOf(x.even) ? ', not drawn yet' : ''}${x.wall ? ' · wall' : pre(x.odd) === 'AC' ? ' · cooler station' : ''}` }))))));
+  out.push(typeRow, deckFoot());
+  return out;
+}
 function showBlock(a) {
   state.sel.block = a.id; state.sel.shown = a.id;
   const r = a.kind === 'zone' ? a.r : blockRect(a.b || a); if (!r) return;
@@ -3510,7 +3632,9 @@ function panelSave() {
     line(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All codes placed', 'codes'),
     line(m.doors.length > 0, m.doors.length ? `${m.doors.length} door${m.doors.length === 1 ? '' : 's'}` : 'No doors marked', 'doors'),
     isSams() ? null : line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} section ends answered`, 'sections'),
-    isSams() ? null : (() => { const n = unlList().length; return line(!n, n ? `${n} shel${n === 1 ? 'f' : 'ves'} with no aisle code to check` : 'Every long shelf has a code', 'codes'); })()));
+    isSams() ? null : (() => { const n = unlList().length; return line(!n, n ? `${n} shel${n === 1 ? 'f' : 'ves'} with no aisle code to check` : 'Every long shelf has a code', 'codes'); })(),
+    isSams() ? null : (() => { const bp = backPairs().filter(x => x.ask), n = bp.filter(x => !x.ans).length, nd = bp.filter(x => x.ans === 'own' && !shelfRectOf(x.even)).length;
+      return line(!n && !nd, n ? `${n} even aisle${n === 1 ? '' : 's'} not checked` : nd ? `${nd} even aisle${nd === 1 ? '' : 's'} of their own not drawn yet` : 'Every even aisle checked', 'backs'); })()));
   out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Share map file (backup)', on: { click: () => shareOpenMap() } }),
     el('button', { cls: 'btn alt small', text: 'Save picture', on: { click: exportPng } })));
   out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
@@ -3567,7 +3691,7 @@ function serialize(withImage) {
     blocks: m.blocks.map(b => ({ id: b.id, prefix: b.prefix, codes: b.codes, axis: b.axis, start: b.start, ...(b.shelves ? { shelves: b.shelves } : {}) })),
     blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
-    lines: m.lines, zoneStart: m.zoneStart || {}, notAisles: m.notAisles || [],
+    lines: m.lines, zoneStart: m.zoneStart || {}, notAisles: m.notAisles || [], backs: m.backs || {},
     secCount: m.secCount || {}, secSeen: m.secSeen || {}, secPending: m.secPending || {},
     ...(withImage ? { mapImage: withImage } : {}),
   };
@@ -3587,6 +3711,7 @@ function deserialize(d) {
     shelfFix: Object.fromEntries(Object.entries(d.shelfFix || {}).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])),
     zones: d.zones || { cell: 36, cells: {} }, lines: d.lines || {},
     notAisles: (Array.isArray(d.notAisles) ? d.notAisles : []).map(String).filter(k => /^\d+,\d+,\d+,\d+$/.test(k)),
+    backs: Object.fromEntries(Object.entries(d.backs && typeof d.backs === 'object' ? d.backs : {}).filter(([k, v]) => validCode(k) && ['back', 'own', 'none'].includes(v))),
     zoneStart: Object.fromEntries(Object.entries(d.zoneStart || {}).filter(([, v]) => ['left', 'right', 'top', 'bottom'].includes(v)).map(([k, v]) => [String(k), v])),
     secCount: secNums(d.secCount), secSeen: secNums(d.secSeen),
     secPending: Object.fromEntries(Object.entries(d.secPending || {}).filter(([k, v]) => /^[A-Z]{1,3}\d{1,3}$/.test(k) && v && Number.isInteger(+v.n) && +v.n >= 1 && +v.n < 100).map(([k, v]) => [k, { n: +v.n, order: String(v.order || ''), t: +v.t || 0 }])),
@@ -3894,14 +4019,19 @@ function pageHelp() {
     sec('setup', 'Making a map, step by step',
       p('On the Maps tab, tap New map. Each step fits on one screen: the map on top, what to do under it, and an orange button at the bottom that moves you on. The numbers across the top jump to any step.'),
       step(1, 'Screenshots', ['Choose your map screenshots and tap Build the map. The app lines them up by the aisle labels they share and reads every label it can. It takes a minute or two on a phone, so keep the screen on.', 'If it warns that part of the store may be missing, tap Show me. If that part really is missing, tap Add a screenshot. If your screenshots do cover the whole store, tap Looks good and carry on.']),
-      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read. Dots by the map hides the dots so you can read the labels.', 'The map only labels odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3, and the app works those out.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
-      step(3, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
-      step(4, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
-      step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.', "Optional: Sections in these aisles (or More, Section counts for every aisle) takes the number of sections you counted in the store. Without one, each aisle's count is estimated from its length, about 4 feet a section, and raised whenever an order shows a higher section (Settings, Learn section counts)."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
-      step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
+      step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read. Dots by the map hides the dots so you can read the labels.', 'The map only labels odd numbers. The next step checks where each even one is.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
+      step(3, 'Even aisles', ['An even aisle is usually the other side of the odd one before it, so J4 is the back of J3. Not always: a shelf along the outside wall has no back, and cooler stations like the AC ones stand on their own. This step asks only about the even aisles that may break the rule: the one after an odd aisle that runs along the outside wall, and the AC cooler stations. The odd one is outlined in gold.', 'On the back: that is where its items go. Its own shelf: drag a box over where it really is, then say which end is section 1. No J4: the run ends at J3. Every other even aisle is taken as the back of its odd one. If one turns out not to be, open Another even aisle is somewhere else, type it and draw it.', "Until you answer, an even aisle is taken as the back of its odd one, the way it always was."]),
+      step(4, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
+      step(5, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
+      step(6, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.', "Optional: Sections in these aisles (or More, Section counts for every aisle) takes the number of sections you counted in the store. Without one, each aisle's count is estimated from its length, about 4 feet a section, and raised whenever an order shows a higher section (Settings, Learn section counts)."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
+      step(7, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
+
+    sec('backs', 'Even aisles',
+      p("Walmart's map labels odd aisles only. Most even aisles are the back of the odd one before them, but a shelf along a wall, a cooler station or the last aisle in a run can break that, and an item sent to the wrong side of the store costs a long walk. The Even aisles step in map setup finds the ones that may break the rule, the even aisle after an odd one that runs along the outside wall and the AC cooler stations, and asks about each once: on the back, its own shelf (you drag a box over it), or doesn't exist. The rest are taken as the back."),
+      p("Found one mid-shop? On the stop, tap More, then Mark where it is, and tap the spot. That makes it a shelf of its own for every order after.")),
 
     sec('sams', "Sam's Club maps",
-      p("A Sam's Club map labels every section where it sits: F8-3 is aisle F8, section 3, and each side of a shelf row has its own aisle code. The app sees those labels when it builds the map and sends each item to its own section's label, so there are no section ends to answer and no displays to paint. Setup is just Screenshots, Codes and Doors."),
+      p("A Sam's Club map labels every section where it sits: F8-3 is aisle F8, section 3, and each side of a shelf row has its own aisle code. The app sees those labels when it builds the map and sends each item to its own section's label, so there are no section ends to answer and no displays to paint. Setup is just Screenshots, Codes and Doors; both sides of every row are labeled, so there are no even aisles to check either."),
       el('ol', {},
         li(b('Screenshots. '), "Open any item's Find Item map in Spark and zoom in until labels like F8-3 are easy to read. Work across in rows as for a Walmart map, overlapping each shot with the last. Stretches with few labels, like the registers or produce, still need to share at least one label with a neighbouring shot."),
         li(b('Edges. '), "Keep the same zoom for every shot; a shot at another zoom is left out. If Spark won't scroll a stretch along a wall into view at that zoom, that stretch is left off the map, and you can add its aisles by hand when an order needs them (next)."),
@@ -3999,7 +4129,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.9.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4016,5 +4146,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
