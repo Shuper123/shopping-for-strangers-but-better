@@ -81,6 +81,7 @@ body:not(.hasmap) .vtools{display:none}
   .work{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;flex:none}
   .viewer{height:56vh;min-height:300px}
   body:not(.hasmap) .viewer{height:150px;min-height:0}
+  body.storehome.hasmap .viewer{height:24vh;min-height:170px}
   .panel{border-left:0;border-top:1px solid var(--line);overflow:visible}
   .empty b{font-size:18px}
   body.view-edit .editbar{position:sticky;top:0;z-index:3}
@@ -304,3 +305,10 @@ body.view-edit .panel .sl{gap:2px}
 .secrow .in.sec{width:72px}
 .secrow .pend{flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .dialog .card.big .dlgfoot{position:sticky;bottom:-14px;background:var(--bg);padding:10px 0 4px;margin-top:8px;border-top:1px solid var(--line)}
+
+/* store home: a new order first */
+.card.neworder{border:2px solid var(--accent);background:var(--bg);gap:12px;padding:18px}
+.card.neworder h3{margin:0;font-size:20px}
+.card.neworder .btn.big{width:100%}
+.card.neworder .links{display:flex;flex-wrap:wrap;gap:6px 16px}
+.card.lastorder .note{display:block}
