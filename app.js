@@ -2376,9 +2376,9 @@ function placeItems(items) {
   const byCode = new Map(), blockOf = new Map();
   for (const b of m.blocks) for (const c of b.codes) { blockOf.set(c, b); if (b.shelves && b.shelves[c]) byCode.set(c, b.shelves[c]); }
   const pitch = shelfPitch(), secPx = sectionPx(), askMin = ASK_LEN * pitch;
-  const maxSec = {}, maxDisp = {};
+  const maxSec = {}, maxDisp = {}, dispSec = {};
   const keyOf = (code, p, n) => n % 2 === 0 && byCode.has(code) ? code : p + (n % 2 ? n : n - 1);
-  for (const it of items) { const c = fixCode(it.code), p = pre(c), n = num(c); if (isNaN(n)) continue; const sh = keyOf(c, p, n); if (it.sec < 100 && !it.check) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); }
+  for (const it of items) { const c = fixCode(it.code), p = pre(c), n = num(c); if (isNaN(n)) continue; const sh = keyOf(c, p, n); if (it.sec < 100 && !it.check) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); if (it.sec >= 1 && it.sec < 100 && !it.check) dispSec[c] = Math.max(dispSec[c] || 0, it.sec); }
   const strips = Object.fromEntries(zoneStrips(pitch).map(z => [z.code, z]));
   const out = [];
   for (const it of items) {
@@ -2429,12 +2429,22 @@ function placeItems(items) {
       } else if (m.zones.cells[p] && m.zones.cells[p].size) {     // a pallet or display area you painted
         const line = m.lines[p];
         const zs = strips[p], zst = m.zoneStart && m.zoneStart[p];
-        if (line && line.length) { pt = line[Math.min(line.length - 1, Math.max(0, n - 1))]; how = n > line.length ? 'past the end of its number line' : ''; }
+        // Displays in a row run in number order from the end you set, each as many sections long as orders have shown
+        // (learned over past orders, raised by this one), about 4 feet a section, squeezed if that overruns the area
+        const cntOf = displayCounts(p, dispSec), sec = it.sec >= 1 && it.sec < 100 ? Math.min(it.sec, cntOf(n)) : 1;
+        if (line && line.length) {
+          const k = Math.min(line.length - 1, Math.max(0, n - 1)), a = line[k], b2 = line[k + 1];
+          pt = b2 && n <= line.length ? [a[0] + (b2[0] - a[0]) * (sec - 0.5) / cntOf(n), a[1] + (b2[1] - a[1]) * (sec - 0.5) / cntOf(n)] : a;
+          how = n > line.length ? 'past the end of its number line' : '';
+        }
         else if (zs && zst && !isNaN(n)) {
           const cz = m.zones.cell, H = zst === 'left' || zst === 'right', cells = [...m.zones.cells[p]].map(k => k.split(',').map(Number)).map(([i, j]) => [(i + 0.5) * cz, (j + 0.5) * cz]);
           const along = c => H ? c[0] : c[1], lo = Math.min(...cells.map(along)) - cz / 2, hi = Math.max(...cells.map(along)) + cz / 2, L = hi - lo;
-          const cnt = Math.max(2, Math.round(L / secPx), maxDisp[p] || 0), w = L / cnt;
-          const a = zst === 'right' || zst === 'bottom' ? hi - (Math.min(n, cnt) - 0.5) * w : lo + (Math.min(n, cnt) - 0.5) * w;
+          const last = Math.max(n, maxDisp[p] || 0, ...Object.keys((m.secSeen || {})).filter(k => pre(k) === p).map(num).filter(x => !isNaN(x)));
+          let before = 0, total = 0;
+          for (let k = 1; k <= last; k++) { total += cntOf(k); if (k < n) before += cntOf(k); }
+          const w = Math.min(secPx, L / Math.max(total, 1)), t = Math.min(L - w / 2, (before + sec - 0.5) * w);
+          const a = zst === 'right' || zst === 'bottom' ? hi - t : lo + t;
           const near = cells.filter(c => Math.abs(along(c) - a) <= cz * 0.75), use = near.length ? near : [cells.reduce((best, c) => Math.abs(along(c) - a) < Math.abs(along(best) - a) ? c : best)];
           const cross = use.reduce((sum, c) => sum + (H ? c[1] : c[0]), 0) / use.length;
           pt = H ? [a, cross] : [cross, a];
@@ -3160,13 +3170,28 @@ function secInfo(shelf) {                       // everything the Sections dialo
   const est = Math.max(2, Math.round(len / sectionPx(b))), manual = (m.secCount || {})[shelf] || 0, seen = (m.secSeen || {})[shelf] || 0;
   return { b, est, manual, seen, pending: (m.secPending || {})[shelf] || null, count: secCountFor(shelf, b, len) };
 }
+// How many sections each display of a painted kind has: the most any order has shown (kept as the map learns), raised
+// by this order. A display no order has shown yet gets the typical count of the others, or 1 if none is known.
+function displayCounts(p, dispSec = {}) {
+  const seen = settings.learnSections ? state.marks.secSeen || {} : {}, n = {};
+  for (const [k, v] of Object.entries(seen)) if (pre(k) === p && !isNaN(num(k))) n[num(k)] = v;
+  for (const [k, v] of Object.entries(dispSec)) if (pre(k) === p && !isNaN(num(k))) n[num(k)] = Math.max(n[num(k)] || 0, v);
+  const known = Object.values(n).filter(v => v > 0), typical = known.length ? Math.round(median(known)) : 1;
+  return k => n[k] || typical;
+}
 function learnSections(items) {
   if (!settings.learnSections || !state.map || isSams()) return;     // Sam's Club labels every section, so there's nothing to learn
   const m = state.marks, order = state.order.log ? state.order.log.id : '', top = {}, evenTop = {};
+  let changed = false;
   for (const it of items) {
     if (it.check || !(it.sec >= 1 && it.sec < 100)) continue;
     const code = fixCode(it.code); if (!validCode(code)) continue;
-    const sh = shelfOf(code); if (!sh) continue;
+    const sh = shelfOf(code), z = m.zones.cells[pre(code)];
+    if (z && z.size && !secInfo(sh)) {                             // a display in an area you painted: count its sections
+      if (it.sec > ((m.secSeen || {})[code] || 0)) { m.secSeen = { ...(m.secSeen || {}), [code]: it.sec }; logEvent('learn', { what: `${code}: now ${it.sec} sections` }); changed = true; }
+      continue;
+    }
+    if (!sh) continue;
     if (sh !== code && num(code) % 2 === 0) { (evenTop[sh] = evenTop[sh] || {})[code] = Math.max((evenTop[sh] || {})[code] || 0, it.sec); continue; }
     top[sh] = Math.max(top[sh] || 0, it.sec);
   }
@@ -3174,7 +3199,6 @@ function learnSections(items) {
     const info = secInfo(sh); if (!info) continue;
     for (const n of Object.values(byCode)) if (n <= SEC_JUMP * Math.max(info.count, top[sh] || 0)) top[sh] = Math.max(top[sh] || 0, n);
   }
-  let changed = false;
   for (const [sh, n] of Object.entries(top)) {
     const info = secInfo(sh); if (!info || n <= info.count) continue;
     const pend = (m.secPending || {})[sh];
@@ -4022,7 +4046,7 @@ function pageHelp() {
       step(2, 'Codes', ['Red dots were read from the map. If the reader missed some, tap Place, then tap where that label is on the map; it moves on to the next one. Check shows the few labels that were only partly read. Dots by the map hides the dots so you can read the labels.', 'The map only labels odd numbers. The next step checks where each even one is.', 'Once every code is placed, it boxes in red any long shelf that has no code, which catches labels the reader never saw, like the last aisle in a run. Name the ones that are aisles; one tap clears the rest.'], 'clip-codes', 'Placing a missed aisle code on the map'),
       step(3, 'Even aisles', ['An even aisle is usually the other side of the odd one before it, so J4 is the back of J3. Not always: a shelf along the outside wall has no back, and cooler stations like the AC ones stand on their own. This step asks only about the even aisles that may break the rule: the one after an odd aisle that runs along the outside wall, and the AC cooler stations. The odd one is outlined in gold.', 'On the back: that is where its items go. Its own shelf: drag a box over where it really is, then say which end is section 1. No J4: the run ends at J3. Every other even aisle is taken as the back of its odd one. If one turns out not to be, open Another even aisle is somewhere else, type it and draw it.', "Until you answer, an even aisle is taken as the back of its odd one, the way it always was."]),
       step(4, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end back at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
-      step(5, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1 and spaces them along it.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
+      step(5, 'Display zones', ['Spark lists some items under codes like GR1 or FT2. Those are displays and pallets that move around, so pick a code and paint where that kind sits. If they stand in a row, paint the row as a strip: the next step asks which end is number 1. From that end, GR1 comes first, then GR2 and so on, and each item goes to its own section, about 4 feet apart. Each display\'s section count is learned from orders, so GR1 section 11 lands well past GR1 section 2.', 'This step is optional, but it keeps those items off the Unplaced list.'], 'clip-displays', 'Painting a display zone'),
       step(6, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.', "Optional: Sections in these aisles (or More, Section counts for every aisle) takes the number of sections you counted in the store. Without one, each aisle's count is estimated from its length, about 4 feet a section, and raised whenever an order shows a higher section (Settings, Learn section counts)."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
       step(7, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
 
@@ -4129,7 +4153,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.9.1';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4146,5 +4170,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
