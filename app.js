@@ -1656,13 +1656,31 @@ function go(step) {
   if (step === 'backs') state.sel.shownBack = null;          // show the one it's on
   if (step === 'doors' && state.map) setMode('door');
 }
+// A setup step is done when nothing in it is left to answer
+function stepDone(step) {
+  const m = state.marks;
+  if (!state.map) return false;
+  try {
+    switch (step) {
+      case 'map': return true;
+      case 'codes': return !m.review.length && !unlList().length;
+      case 'backs': { const bp = backPairs().filter(x => x.ask); return bp.every(x => x.ans && (x.ans !== 'own' || shelfRectOf(x.even))); }
+      case 'doors': return m.doors.length > 0;
+      case 'displays': return Object.values(m.zones.cells).some(z => z && z.size);
+      case 'sections': { const runs = sectionRuns(); return runs.every(b => b.start); }
+      default: return false;
+    }
+  } catch (e) { return false; }
+}
 function renderSteps() {
-  const steps = stepList().map(s => s[0]);
+  const steps = stepList().map(s => s[0]), marks = state.tab === 'maps' && state.editing;
   for (const b of document.querySelectorAll('#steps button')) {
     b.setAttribute('aria-current', b.dataset.step === state.step ? 'step' : 'false');
     b.disabled = b.dataset.step !== 'map' && b.dataset.step !== 'save' && !state.map;
     b.hidden = !steps.includes(b.dataset.step);
-    const n = b.querySelector('.n'); if (n) n.textContent = String(steps.indexOf(b.dataset.step) + 1);
+    const n = b.querySelector('.n'), done = marks && !b.hidden && stepDone(b.dataset.step);
+    b.classList.toggle('done', done);
+    if (n) n.textContent = done ? '✓' : String(steps.indexOf(b.dataset.step) + 1);
   }
   $('#storeName').textContent = state.tab === 'help' ? '' : state.store.name || (state.map ? 'Unnamed store' : '');
   document.body.classList.toggle('hasmap', !!state.map);
@@ -2776,9 +2794,9 @@ function panelShop() {
     // an order under way that had a route (the phone closed the app mid-shop): plan the rest straight away
     if (!o.home && o.items.length && o.log && o.log.events.some(x => x.e === 'route') && !o.result) setTimeout(() => { if (!o.result && !o.busy && !o.home) findRoute(); }, 0);
   }
-  const out = [el('div', { cls: 'row', style: 'justify-content:space-between;align-items:flex-start' },
-    el('div', {}, el('h2', { text: state.store.name || 'This store' }), el('p', { cls: 'note', text: state.store.sample ? 'Made-up sample store' : state.map.built ? 'Map made ' + fmtDate(state.map.built) : '' })),
-    el('button', { cls: 'btn alt small', text: 'Change store', on: { click: () => { closeStore(); renderAll(); } } }))];
+  const out = [el('button', { cls: 'storeswitch', 'aria-label': `${state.store.name || 'This store'}. Change store`, on: { click: storeSwitcher } },
+    el('span', { cls: 'grow' }, el('b', { text: state.store.name || 'This store' }), el('span', { cls: 'note', text: state.store.sample ? 'Made-up sample store' : state.map.built ? 'Map made ' + fmtDate(state.map.built) : '' })),
+    el('span', { cls: 'chev', 'aria-hidden': 'true', text: '▾' }))];
   if (o.reading) {
     out.push(el('div', { cls: 'card' }, el('b', { id: 'readNote', text: o.reading.note }), el('p', { cls: 'note', text: (o.reading.merge ? 'Looking for items that are new since the order was read. Your check marks stay. ' : '') + 'The screenshots are read here on this phone and never uploaded.' })));
     return out;
@@ -2788,6 +2806,7 @@ function panelShop() {
     el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': label, on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) readOrder(fs, { merge }); } } }));
   const sampleOrder = state.store.sample ? el('button', { cls: 'btn alt', text: 'Use the sample order', on: { click: useSampleOrder } }) : null;
   if (o.home && o.items.length) return shopHome(out[0], pick, sampleOrder);
+  if (!o.items.length && !o.note) return shopHome(out[0], pick, sampleOrder);
   if (!o.items.length) {
     getPairs().catch(() => { /* it loads again when screenshots are chosen */ });       // load the reader while screenshots are picked
     out.push(el('div', { cls: 'card' }, el('h3', { text: 'Add the order' }),
@@ -2806,6 +2825,10 @@ function panelShop() {
     const extra = isFinite(r.free) && r.free > 0 && r.total > r.free ? Math.round(100 * (r.total / r.free - 1)) : 0;
     out.push(el('div', { cls: 'card' },
       el('div', { cls: 'summary' }, el('b', { text: String(left) }), el('span', { text: left === r.stops.length ? `stops, from ${r.startName} to ${r.endName}` : `of ${r.stops.length} stops left, ending at ${r.endName}` })),
+      el('div', { cls: 'progline', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * (r.stops.length - left) / Math.max(1, r.stops.length))}%` })),
+      (() => { const st = storeStats[state.store.id], itemsLeft = o.items.filter(it => !o.done[it.id]).length;
+        if (!st) { orderStats(state.store.id).then(() => { if (storeStats[state.store.id] && storeStats[state.store.id].per && state.tab === 'shop') renderPanel(); }).catch(() => {}); return null; }
+        return st.per && itemsLeft ? el('p', { cls: 'note', text: `About ${Math.max(1, Math.round(itemsLeft * st.per / 60))} min left at your usual pace here (${Math.round(st.per)} s an item).` }) : null; })(),
       saved != null ? el('p', { text: saved > 0 ? `About ${saved}% less walking than going down Spark's list in order.` : "Spark's order is already about as short as it gets." }) : null,
       extra > 0 ? el('p', { cls: 'note', text: `Your route options add about ${extra}% to the walk.` }) : null,
       r.unreachable ? el('p', { cls: 'note bad', text: `${r.unreachable} stop${r.unreachable === 1 ? '' : 's'} couldn't be reached on the map's floor.` }) : null,
@@ -2905,6 +2928,46 @@ function panelShop() {
   out.push(pastOrdersBox(state.store.id));
   return out;
 }
+// Stores to switch to, in a sheet over the shop screen
+async function storeSwitcher() {
+  if (storeList === null) await listStores();
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
+  const close = () => dlg.classList.remove('on');
+  body.replaceChildren(el('h3', { text: 'Shop at' }),
+    el('div', { cls: 'switchlist' }, ...(storeList || []).map(st => el('button', { cls: 'switchrow' + (st.id === state.store.id ? ' current' : ''), on: { click: () => { close(); if (st.id !== state.store.id) openStore(st.id, { tab: 'shop' }); } } },
+      st.thumb ? el('img', { cls: 'thumb', src: st.thumb, alt: '' }) : el('span', { cls: 'thumb' }),
+      el('span', { cls: 'grow' }, el('b', { text: st.name }), el('span', { cls: 'note', text: st.sample ? 'Sample, made-up store' : 'Map made ' + fmtDate(st.built) })),
+      st.id === state.store.id ? el('span', { cls: 'tag', text: 'Here now' }) : null))),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Make a map for another store', on: { click: () => { close(); newMap(); } } }),
+      el('button', { cls: 'btn alt small', text: 'Close', on: { click: close } })));
+  dlg.classList.add('on');
+}
+// How the orders at this store have gone: a few numbers from the order log, kept for the time-left estimate too
+const storeStats = {};
+async function orderStats(storeId) {
+  const rows = await pastOrders(storeId), now = Date.now(), per = [], saved = [];
+  for (const L of rows) {
+    const f = logFacts(L);
+    if (f.checks.length >= 5 && f.last > f.first) per.push((f.last - f.first) / 1000 / f.checks.length);
+    const r0 = f.firstRoute; if (r0 && r0.spark > 0 && r0.feet > 0) saved.push(1 - r0.feet / r0.spark);
+  }
+  const recent = per.slice(0, 10);
+  const st = { week: rows.filter(L => now - L.started < 7 * 864e5).length, total: rows.length, per: recent.length ? median(recent) : 0, best: per.length ? Math.min(...per) : 0, saved: saved.length ? median(saved.slice(0, 10)) : null };
+  storeStats[storeId] = st;
+  return st;
+}
+function statsCard(storeId) {
+  const box = el('div', { cls: 'stats', 'aria-live': 'polite' });
+  orderStats(storeId).then(st => {
+    if (!st.total) { box.remove(); return; }
+    const tile = (label, value, sub) => el('div', { cls: 'stat' }, el('span', { cls: 'note', text: label }), el('b', { text: value }), sub ? el('span', { cls: 'note', text: sub }) : null);
+    box.replaceChildren(...[
+      tile('Orders this week', String(st.week), `${st.total} in all`),
+      st.per ? tile('Per item', `${Math.round(st.per)} s`, st.best ? `best ${Math.round(st.best)} s` : '') : null,
+      st.saved != null ? tile('Walking saved', `${Math.max(0, Math.round(100 * st.saved))}%`, "vs Spark's list") : null].filter(Boolean));
+  }).catch(() => box.remove());
+  return box;
+}
 // Clear the order for a new one; the old one stays under Past orders
 function freshOrder() {
   const o = state.order;
@@ -2920,7 +2983,7 @@ function shopHome(head, pick, sampleOrder) {
   const carryOn = () => { o.home = false; renderAll(); if (f && f.routes.length && !o.result) findRoute(); };
   getPairs().catch(() => { /* it loads again when screenshots are chosen */ });
   const newPick = el('label', { cls: 'btn go big file' }, 'Add Shopping Preview screenshots',
-    el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Choose screenshots for a new order', on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (!fs.length) return; freshOrder(); readOrder(fs); } } }));
+    el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Choose screenshots', on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (!fs.length) return; freshOrder(); readOrder(fs); } } }));
   return [head,
     el('div', { cls: 'card neworder' }, el('h3', { text: 'New order' }),
       el('p', { text: "Screenshot the order's Shopping Preview in Spark, one long scrolling shot or a few that overlap, and add them here." }),
@@ -2929,11 +2992,12 @@ function shopHome(head, pick, sampleOrder) {
         el('button', { cls: 'linkbtn', text: 'Type the items instead', on: { click: () => { freshOrder(); o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1 }); logStart('typed'); logEvent('add'); renderPanel(); } } }),
         el('button', { cls: 'linkbtn', text: 'How to take these screenshots', on: { click: () => openHelp('order') } }),
         sampleOrder ? el('button', { cls: 'linkbtn', text: 'Use the sample order', on: { click: () => { freshOrder(); useSampleOrder(); } } }) : null)),
-    el('div', { cls: 'card lastorder' },
+    n ? el('div', { cls: 'card lastorder' },
       el('div', { cls: 'row', style: 'justify-content:space-between;align-items:center' },
         el('span', {}, el('b', { text: finished ? 'Last order' : 'Order in progress' }),
           el('span', { cls: 'note', text: [started ? `${fmtDate(started)}, ${clock(started)}` : '', `${n} item${n === 1 ? '' : 's'}`, finished ? 'all checked off' : doneN ? `${doneN} checked off` : ''].filter(Boolean).join(' · ') })),
-        el('button', { cls: 'btn alt small', text: finished ? 'Open' : 'Carry on', on: { click: carryOn } }))),
+        el('button', { cls: 'btn alt small', text: finished ? 'Open' : 'Carry on', on: { click: carryOn } }))) : null,
+    statsCard(state.store.id),
     pastOrdersBox(state.store.id)];
 }
 async function useSampleOrder() {
@@ -4219,7 +4283,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.10.0';
+const APP_VERSION = '1.11.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4236,5 +4300,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
