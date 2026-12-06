@@ -198,20 +198,22 @@ details summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;alig
 .nextbar .num b{font-size:22px;font-weight:800}
 .nextbar .num small{font-size:12px;opacity:.85;margin-left:1px}
 .nextbar .what{flex:1;display:flex;flex-direction:column;gap:2px;line-height:1.2;min-width:0}
-.nextbar .where{display:flex;align-items:baseline;gap:8px;white-space:nowrap}
-.nextbar .where b{font-size:24px;font-weight:800;letter-spacing:-.01em}
-.nextbar .where span{font-size:17px;font-weight:700}
+.nextbar .where{display:flex;align-items:baseline;gap:8px;white-space:nowrap;overflow:hidden}
+.nextbar .where b{flex:none}
+.nextbar .where span{overflow:hidden;text-overflow:ellipsis}
+.nextbar .where b{font-size:22px;font-weight:800;letter-spacing:-.01em}
+.nextbar .where span{font-size:15px;font-weight:700}
 .nextbar .items1{display:flex;align-items:center;gap:6px;font-size:14px;min-width:0}
 .nextbar .it1{display:flex;align-items:center;gap:6px;min-width:0}
 .nextbar .it1 .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .nextbar .more{flex:none;font-size:13px;color:var(--mute);font-weight:600}
 .nextbar .after{font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.nextbar .gotit{flex:none;min-height:52px;padding:8px 18px;font-size:17px;border-radius:14px}
+.nextbar .gotit{flex:none;min-height:52px;padding:8px 14px;font-size:16px;border-radius:14px}
 .nextbar .undo,.nextbar .show{flex:none;width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:20px;display:grid;place-items:center;padding:0;cursor:pointer}
 .nextbar .show svg{width:22px;height:22px}
 .nextbar .it1 .nm{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;white-space:normal}
 @media (max-width:900px){
-  body.shopping .nextbar{display:flex;position:fixed;left:8px;right:8px;bottom:calc(var(--tabh) + var(--safeb) + 8px);z-index:5;gap:10px;align-items:center;padding:12px 10px 10px 10px;border-radius:16px;background:var(--bg);border:2px solid var(--accent);box-shadow:0 6px 24px rgba(0,0,0,.25);overflow:hidden}
+  body.shopping .nextbar{display:flex;position:fixed;left:8px;right:8px;bottom:calc(var(--tabh) + var(--safeb) + 8px);z-index:5;gap:8px;align-items:center;padding:12px 10px 10px 10px;border-radius:16px;background:var(--bg);border:2px solid var(--accent);box-shadow:0 6px 24px rgba(0,0,0,.25);overflow:hidden}
   body.shopping main{padding-bottom:calc(var(--tabh) + var(--safeb) + 110px)}
 }
 /* half of a split screen: no app bar or tabs, the map fills what's left above the bar */
@@ -352,3 +354,21 @@ body.view-edit .panel .sl{gap:2px}
 .card.neworder .btn.big{width:100%}
 .card.neworder .links{display:flex;flex-wrap:wrap;gap:6px 16px}
 .card.lastorder .note{display:block}
+
+/* store switcher, stats and progress */
+.storeswitch{display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:10px 14px;border-radius:14px;border:1px solid var(--line);background:var(--card);cursor:pointer}
+.storeswitch b{display:block;font-size:20px;line-height:1.2}
+.storeswitch .chev{font-size:18px;color:var(--mute)}
+.switchlist{display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow-y:auto}
+.switchrow{display:flex;align-items:center;gap:10px;text-align:left;padding:8px;border-radius:12px;border:1px solid var(--line);background:var(--bg);cursor:pointer}
+.switchrow.current{border:2px solid var(--accent)}
+.switchrow b{display:block}
+.switchrow .thumb{width:56px;height:40px;border-radius:8px;object-fit:cover;background:var(--panel);flex:none}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
+.stats:empty{display:none}
+.stat{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border-radius:12px;background:var(--card)}
+.stat b{font-size:22px;line-height:1.1}
+.progline{height:6px;border-radius:3px;background:var(--panel);overflow:hidden}
+.progline span{display:block;height:100%;background:var(--good)}
+.steps button.done .n{opacity:1;color:var(--good);font-weight:800}
+.steps button.done[aria-current=step] .n{color:inherit}
