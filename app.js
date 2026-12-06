@@ -2,6 +2,7 @@
 {
 // ---------- constants and state ----------
 const CODE_RE = /^(?:[A-Z]{1,2}\d{1,2}|RX\d)$/;
+const SAMS_RE = /^[A-Z]{1,4}\d{1,2}-\d{1,3}$/;   // Sam's Club labels every section: aisle F8, section 3 is "F8-3"
 const I_MISREAD = /^1(\d{1,2})$/;           // capital I read as 1, e.g. I31 -> "131"
 const WHITELIST = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 const ZONES = [['GR', 'Grocery', '#1f6feb'], ['MD', 'Middle', '#d29922'], ['GM', 'General merch', '#8957e5'], ['BK', 'Back', '#1a7f64'], ['FT', 'Front', '#e8251a']];
@@ -30,7 +31,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {} };
+  return { kind: '', codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {} };
 }
 
 // ---------- small helpers ----------
@@ -48,6 +49,9 @@ const el = (tag, props = {}, ...kids) => {
 };
 const pre = c => (c.match(/^[A-Z]+/) || [''])[0];
 const num = c => parseInt(c.slice(pre(c).length), 10);
+const isSams = () => state.marks.kind === 'sams';
+const aisleOf = c => String(c).split('-')[0];
+const secOf = c => parseInt(String(c).split('-')[1], 10);
 const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -506,17 +510,57 @@ function cleanButtons(c) {
 
 // ---------- building the map ----------
 const inRects = (ms, x, y) => !!ms && ms.some(m => x > m.x0 && x < m.x1 && y > m.y0 && y < m.y1);
-function codesFromWords(words, k, masks) {
+// at: maps a point of the read picture back to the screenshot (a turned picture); sams: Sam's Club labels only
+function codesFromWords(words, k, masks, { at = null, sams = false } = {}) {
   const out = [];
   for (const w of words) {
     if (!w.t || w.c <= 50) continue;
-    const x = w.x / k, y = w.y / k;
+    const p = at ? at(w.x / k, w.y / k) : { x: w.x / k, y: w.y / k }, x = p.x, y = p.y;
     if (inRects(masks, x, y)) continue;
     let code = w.t, fixed = false;
+    if (SAMS_RE.test(code)) { out.push({ code, x, y, fixed, sams: true }); continue; }
+    if (sams) continue;
     if (!CODE_RE.test(code)) { const m = I_MISREAD.exec(code); if (!m) continue; code = 'I' + m[1]; fixed = true; }
     out.push({ code, x, y, fixed });
   }
   return out;
+}
+// Sam's Club maps box every section, and the box lines break up the reading. Keep only the dark ink, without
+// the long straight runs that make the boxes (letters are shorter than 24 screen pixels), scaled up by k.
+function unboxed(src, k) {
+  const c = scaled(src, k), g = c.getContext('2d', { willReadFrequently: true }), W = c.width, H = c.height;
+  const im = g.getImageData(0, 0, W, H), a = im.data, ink = new Uint8Array(W * H), kill = new Uint8Array(W * H), L = 24 * k;
+  for (let i = 0, p = 0; p < W * H; i += 4, p++) ink[p] = a[i] * 0.299 + a[i + 1] * 0.587 + a[i + 2] * 0.114 < 170 ? 1 : 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W;) {
+    if (!ink[y * W + x]) { x++; continue; }
+    let e = x; while (e < W && ink[y * W + e]) e++;
+    if (e - x >= L) for (let t = x; t < e; t++) kill[y * W + t] = 1;
+    x = e;
+  }
+  for (let x = 0; x < W; x++) for (let y = 0; y < H;) {
+    if (!ink[y * W + x]) { y++; continue; }
+    let e = y; while (e < H && ink[e * W + x]) e++;
+    if (e - y >= L) for (let t = y; t < e; t++) kill[t * W + x] = 1;
+    y = e;
+  }
+  for (let i = 0, p = 0; p < W * H; i += 4, p++) { const v = ink[p] && !kill[p] ? 0 : 255; a[i] = a[i + 1] = a[i + 2] = v; a[i + 3] = 255; }
+  g.putImageData(im, 0, 0);
+  return c;
+}
+// The same picture turned a quarter turn left, so labels printed down the end of an aisle read across
+function turnedLeft(src) {
+  const c = canvasOf(src.height, src.width), g = c.getContext('2d');
+  g.translate(0, src.width); g.rotate(-Math.PI / 2); g.drawImage(src, 0, 0);
+  return c;
+}
+async function readSams(s) {                 // every Sam's Club label in one screenshot
+  const u2 = unboxed(s.band, 2), W = s.band.width;
+  const [[a, c], [b, d]] = await Promise.all([      // the two readers work side by side, each on two pictures
+    (async () => [await readWords(u2, ocrB), await readWords(unboxed(s.band, 3), ocrB)])(),
+    (async () => [await readWords(u2, ocrF), await readWords(turnedLeft(u2), ocrF)])()]);
+  const opt = { sams: true };
+  return [...codesFromWords(a, 2, s.masks, opt), ...codesFromWords(b, 2, s.masks, opt), ...codesFromWords(c, 3, s.masks, opt),
+    ...codesFromWords(d, 2, s.masks, { sams: true, at: (x, y) => ({ x: W - y, y: x }) })];
 }
 function uniqueClean(list) {             // codes read at one spot only (both models may read the same label)
   const by = {}, out = {};
@@ -526,7 +570,40 @@ function uniqueClean(list) {             // codes read at one spot only (both mo
   }
   return out;
 }
-function stitch(shots) {
+// Two shots that share a single label: line them up by it, try nudging b a few pixels each way, and keep the
+// placement only if the shots' pixels match where they overlap. Pixels are compared only where a has something
+// drawn (not bare floor), so an empty stretch of floor can't vouch for a match, and not under either shot's map
+// buttons. Nearly all of them must match, which a wrong placement can't manage. Returns b's offset or null.
+function pixelLink(a, b, dx, dy, ma = [], mb = []) {
+  const pa = a.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, a.width, a.height).data;
+  const pb = b.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, b.width, b.height).data;
+  const N = 6, x0 = Math.max(0, Math.round(dx)) + N, y0 = Math.max(0, Math.round(dy)) + N;
+  const x1 = Math.min(a.width, Math.round(dx) + b.width) - N, y1 = Math.min(a.height, Math.round(dy) + b.height) - N;
+  if (x1 - x0 < 80 || y1 - y0 < 40) return null;
+  const pts = [];
+  for (let y = y0; y < y1; y += 2) for (let x = x0; x < x1; x += 2) {
+    const p = (y * a.width + x) * 4, r = pa[p], g = pa[p + 1], bb = pa[p + 2];
+    if (pa[p + 3] === 255 && !(bb - r >= 15 && r > 200) && !(r > 248 && g > 248 && bb > 248) && !inRects(ma, x, y)) pts.push(x, y);
+  }
+  if (pts.length < 2 * 400) return null;
+  let best = null;
+  for (let oy = -N; oy <= N; oy++) for (let ox = -N; ox <= N; ox++) {
+    const bx = Math.round(dx) + ox, by = Math.round(dy) + oy;
+    let good = 0, cnt = 0;
+    for (let k = 0; k < pts.length; k += 2) {
+      const bxp = pts[k] - bx, byp = pts[k + 1] - by;
+      if (inRects(mb, bxp, byp)) continue;
+      const p = (pts[k + 1] * a.width + pts[k]) * 4, q = (byp * b.width + bxp) * 4;
+      if (pb[q + 3] !== 255) continue;
+      cnt++;
+      if (Math.abs(pa[p] - pb[q]) + Math.abs(pa[p + 1] - pb[q + 1]) + Math.abs(pa[p + 2] - pb[q + 2]) < 90) good++;
+    }
+    if (cnt < 400) continue;
+    if (!best || good / cnt > best.share) best = { dx: bx, dy: by, share: good / cnt, n: cnt };
+  }
+  return best && best.share >= 0.85 ? best : null;
+}
+function stitch(shots, { pixels = false } = {}) {
   const n = shots.length, edges = [];
   for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
     const a = shots[i].clean, b = shots[j].clean, shared = Object.keys(a).filter(c => b[c]);
@@ -556,6 +633,20 @@ function stitch(shots) {
   };
   grow(strong);
   grow(edges);                              // weaker links (2 labels) only for shots still unplaced
+  // Sam's Club: a shot of a stretch with few labels (the registers, produce) may share just one with the rest
+  for (let changed = pixels; changed;) {
+    changed = false;
+    for (let j = 0; j < n; j++) {
+      if (pos[j] || !shots[j].band) continue;
+      for (let i = 0; i < n && !pos[j]; i++) {
+        if (!pos[i] || !shots[i].band) continue;
+        const a = shots[i].clean, b = shots[j].clean, shared = Object.keys(a).filter(c => b[c]);
+        if (shared.length !== 1) continue;
+        const c = shared[0], hit = pixelLink(shots[i].band, shots[j].band, a[c].x - b[c].x, a[c].y - b[c].y, shots[i].masks, shots[j].masks);
+        if (hit) { pos[j] = { x: pos[i].x + hit.dx, y: pos[i].y + hit.dy }; edges.push({ i, j: j, dx: hit.dx, dy: hit.dy, n: 1, shared: 1 }); changed = true; }
+      }
+    }
+  }
   let worst = 0;
   for (const e of edges) if (pos[e.i] && pos[e.j]) worst = Math.max(worst, Math.abs(pos[e.j].x - pos[e.i].x - e.dx), Math.abs(pos[e.j].y - pos[e.i].y - e.dy));
   return { pos, edges, worst };
@@ -716,8 +807,8 @@ function codeTable(hits) {
   for (const [code, groups] of Object.entries(winners)) {
     groups.sort((a, b) => b.length - a.length);
     if (groups.length > 1) {                // a code read at two spots belongs next to its numeric neighbours
-      const p = pre(code), n = num(code);
-      const nb = [n - 2, n + 2].map(k => winners[p + k]).filter(Boolean).map(g => g[0][0]);
+      const p = pre(code), n = num(code), sams = SAMS_RE.test(code);
+      const nb = (sams ? [secOf(code) - 1, secOf(code) + 1].map(k => winners[aisleOf(code) + '-' + k]) : [n - 2, n + 2].map(k => winners[p + k])).filter(Boolean).map(g => g[0][0]);
       if (nb.length) { const d = g => Math.min(...nb.map(r => Math.abs(g[0].x - r.x) + Math.abs(g[0].y - r.y))); groups.sort((a, b) => d(a) - d(b)); }
       else {
         const same = Object.keys(winners).filter(k => k !== code && pre(k) === p).map(k => winners[k][0][0]);
@@ -729,6 +820,34 @@ function codeTable(hits) {
     rows.push({ c: code, x: mean(g.map(r => r.x)), y: mean(g.map(r => r.y)), st: g.every(r => r.fixed) ? 'i' : 'r' });
   }
   return rows;
+}
+// A Sam's Club label sits a section's width from the labels a section or two before and after it, whether its aisle
+// runs in a straight row or turns back along the other side of a small block (D15-1 to D15-4, then D15-5 to D15-8
+// above them). A row can also jump a cross aisle between two sections, so a neighbour straight along the row a few
+// sections' widths further on fits too. A label well away from every such neighbour was misread (F6-3 read as F8-3),
+// so it goes, and no item is sent there. Labels with nothing read near them in section order are kept. Returns how many went.
+function samsTidy(rows) {
+  const by = {}, drop = new Set();
+  for (const r of rows) (by[aisleOf(r.c)] = by[aisleOf(r.c)] || []).push(r);
+  const steps = [];
+  for (const list of Object.values(by)) {
+    const at = new Map(list.map(r => [secOf(r.c), r]));
+    for (const r of list) { const n = at.get(secOf(r.c) + 1); if (n) steps.push(Math.hypot(n.x - r.x, n.y - r.y)); }
+  }
+  if (!steps.length) return 0;
+  const step = median(steps);
+  for (const list of Object.values(by)) {
+    const near = r => list.filter(o => o !== r && Math.abs(secOf(o.c) - secOf(r.c)) <= 2);
+    const fits = (r, o) => {
+      const dk = Math.abs(secOf(o.c) - secOf(r.c)), dx = Math.abs(o.x - r.x), dy = Math.abs(o.y - r.y);
+      return Math.hypot(dx, dy) <= (dk + 0.6) * step || (Math.min(dx, dy) <= 0.35 * step && Math.max(dx, dy) <= (dk + 3) * step);
+    };
+    const backed = new Set(list.filter(r => near(r).some(o => fits(r, o))));
+    // a lone label goes only when a neighbour that does fit its row says it's out of place
+    for (const r of list) if (!backed.has(r) && near(r).some(o => backed.has(o))) drop.add(r);
+  }
+  for (let i = rows.length - 1; i >= 0; i--) if (drop.has(rows[i])) rows.splice(i, 1);
+  return drop.size;
 }
 async function lookFor(code, x, y, rx = 90, ry = 40) {
   const src = state.map.src, S = 4;
@@ -927,7 +1046,7 @@ function detectBlocks(codes, turn = {}, fixes = {}) {
     return { id: g[0] + '-' + g[g.length - 1], prefix: pre(g[0]), codes: g, axis: o, start: null, shelves: Object.fromEntries(g.map(k => [k, S[k].r.map(Math.round)])) };
   }).sort((a, b) => a.prefix.localeCompare(b.prefix) || num(a.codes[0]) - num(b.codes[0]));
 }
-const blockSig = codes => codes.filter(r => !isNaN(num(r.c))).map(r => `${r.c}:${Math.round(r.x / 4)},${Math.round(r.y / 4)}`).sort().join(' ');
+const blockSig = codes => codes.filter(r => !isNaN(num(r.c)) && !SAMS_RE.test(r.c)).map(r => `${r.c}:${Math.round(r.x / 4)},${Math.round(r.y / 4)}`).sort().join(' ');
 const fitsEnd = (axis, st) => axis === 'x' || (axis === 'h' ? st === 'left' || st === 'right' : st === 'top' || st === 'bottom');
 // group again (after reopening an older save, placing codes or turning a run), keeping each answer that still fits
 function upgradeBlocks() {          // saves from before shelves were measured get grouped again once
@@ -936,6 +1055,7 @@ function upgradeBlocks() {          // saves from before shelves were measured g
 }
 function regroup() {
   const m = state.marks, was = new Map();
+  if (isSams()) { m.blocks = []; m.blocksV = BLOCKS_V; m.blocksSig = blockSig(m.codes); return { kept: 0, had: false }; }   // no shelves to group: every section is labelled
   for (const b of m.blocks) if (b.start) for (const c of b.codes) was.set(c, b.start);
   const blocks = detectBlocks(m.codes, m.turn || {}, m.shelfFix || {});
   let kept = 0;
@@ -971,13 +1091,14 @@ async function buildMap() {
         if (line.length > 2) found = line;
       }
     } catch (e) { /* the name is only a suggestion */ }
-    let pinned = 0;
+    let pinned = 0, sams = null;                     // sams: a Sam's Club map, told by the first labels read
     for (let k = 0; k < shots.length; k++) {
       const s = shots[k];
       s.band = bandCanvas(s); s.masks = maskRects(s); s.bad = false;
       if (removePins(s.band)) pinned++;
       const base = 5 + (k / shots.length) * 75, span = 75 / shots.length;
       set(`Reading screenshot ${k + 1} of ${shots.length}`, base);
+      if (sams) { s.r1 = await readSams(s); s.r2 = s.r3 = s.r4 = []; continue; }
       let done = 0;
       const tick = () => set(`Reading screenshot ${k + 1} of ${shots.length}`, base + span * (++done) / 3);
       const c2 = scaled(s.band, 2);
@@ -991,12 +1112,21 @@ async function buildMap() {
         const [f1, f2] = await Promise.all([readWords(flat, ocrB), readWords(flat, ocrF)]);
         s.r4 = [...codesFromWords(f1, 2, s.masks), ...codesFromWords(f2, 2, s.masks)];
       }
+      if (sams === null) {
+        const all = [...s.r1, ...s.r2, ...s.r3, ...s.r4], ds = new Set(all.filter(r => r.sams).map(r => r.code)).size, ws = new Set(all.filter(r => !r.sams).map(r => r.code)).size;
+        if (ds + ws >= 3) sams = ds > ws;
+        if (sams) for (let j = 0; j <= k; j++) { set(`Reading screenshot ${j + 1} of ${shots.length} again`, base); shots[j].r1 = await readSams(shots[j]); shots[j].r2 = shots[j].r3 = shots[j].r4 = []; }
+      }
+    }
+    sams = !!sams;
+    for (const s of shots) {                         // a Walmart map keeps only Walmart codes, and the other way round
+      for (const key of ['r1', 'r2', 'r3', 'r4']) s[key] = s[key].filter(r => !!r.sams === sams);
       s.clean = uniqueClean([...s.r1, ...s.r2, ...s.r3, ...s.r4]);
     }
     ocrProgress = null;
     T.reading = Math.round(performance.now() - T.start);
     set('Lining up the screenshots', 82);
-    const { pos, edges, worst } = stitch(shots);
+    const { pos, edges, worst } = stitch(shots, { pixels: sams });
     const unplaced = shots.map((s, k) => pos[k] ? null : k).filter(k => k !== null);
     unplaced.forEach(k => { shots[k].bad = true; });
     if (shots.length - unplaced.length < 1) throw new Error('None of the screenshots share aisle labels. Zoom in further and overlap each shot with the last.');
@@ -1020,10 +1150,12 @@ async function buildMap() {
         hits.push({ code: r.code, x: (r.x + pos[k].x - minx) * f, y: (r.y + pos[k].y - miny) * f, fixed: r.fixed });
       }
     });
-    const rows = codeTable(hits);
+    const rows = codeTable(hits), review = [];
+    const tidied = sams ? samsTidy(rows) : 0;       // a Sam's Club map labels every section, so there are no gaps to look for
+    const have = new Map(rows.map(r => [r.c, r]));
+    if (!sams) {
     set('Taking a second look at gaps', 88);
     await Promise.all([ocrB.setParameters({ tessedit_char_whitelist: WHITELIST }), ocrF.setParameters({ tessedit_char_whitelist: WHITELIST })]);
-    const have = new Map(rows.map(r => [r.c, r]));
     const byPre = {};
     for (const r of rows) (byPre[pre(r.c)] = byPre[pre(r.c)] || []).push(r);
     const targets = [];
@@ -1046,7 +1178,6 @@ async function buildMap() {
       if (g(n - 2) && g(n + 2)) return { x: (g(n - 2).x + g(n + 2).x) / 2, y: (g(n - 2).y + g(n + 2).y) / 2 };
       return null;
     };
-    const review = [];
     targets.splice(80);                                     // keep the second look bounded
     const oneOff = rows.filter(r => byPre[pre(r.c)].length === 1 && !/^(RX|V|YY)$/.test(pre(r.c)));
     for (let t = 0; t < targets.length; t++) {
@@ -1065,18 +1196,20 @@ async function buildMap() {
     }
     await Promise.all([ocrB.setParameters({ tessedit_char_whitelist: '' }), ocrF.setParameters({ tessedit_char_whitelist: '' })]);
     T.secondLook = Math.round(performance.now() - T.start); T.targets = targets.length;
-    rows.sort((a, b) => pre(a.c).localeCompare(pre(b.c)) || num(a.c) - num(b.c));
+    }
+    rows.sort((a, b) => pre(a.c).localeCompare(pre(b.c)) || num(a.c) - num(b.c) || (secOf(a.c) || 0) - (secOf(b.c) || 0));
     state.marks = blankMarks();
+    if (sams) state.marks.kind = 'sams';
     state.marks.codes = rows.map(r => ({ c: r.c, x: Math.round(r.x * 10) / 10, y: Math.round(r.y * 10) / 10, st: r.st }));
     state.marks.review = [...new Set(review)].filter(c => !have.has(c)).sort((a, b) => pre(a).localeCompare(pre(b)) || num(a) - num(b));
-    state.marks.turn = {}; state.marks.blocks = detectBlocks(state.marks.codes); state.marks.blocksV = BLOCKS_V; state.marks.blocksSig = blockSig(state.marks.codes);
+    state.marks.turn = {}; state.marks.blocks = sams ? [] : detectBlocks(state.marks.codes); state.marks.blocksV = BLOCKS_V; state.marks.blocksSig = blockSig(state.marks.codes);
     state.undo = [];
     // a rebuild of the open store replaces it; a different store becomes a new one
     const prev = state.store, same = prev.id && (!found || !prev.name || found.toLowerCase() === prev.name.toLowerCase());
     state.store = { id: same ? prev.id : null, name: found || (same ? prev.name : '') || '' };
     if (same && oldAsset) state.staleAssets.push(oldAsset);
     const auto = shots.every(s => state.crop.auto && s.auto);
-    state.build = { running: false, done: true, placed: shots.length - unplaced.length, total: shots.length, unplaced: unplaced.map(k => k + 1), flagged: [...new Set(flagged)], worst, codes: rows.length, review: state.marks.review.length, w: map.width, h: map.height, scaled: f < 1, cuts, pinned, auto, buttons };
+    state.build = { running: false, done: true, placed: shots.length - unplaced.length, total: shots.length, unplaced: unplaced.map(k => k + 1), flagged: [...new Set(flagged)], worst, codes: rows.length, review: state.marks.review.length, w: map.width, h: map.height, scaled: f < 1, cuts, pinned, auto, buttons, sams, tidied };
     for (const s of shots) { s.band = null; }
     $('#empty').style.display = 'none';
     fit();
@@ -1486,9 +1619,9 @@ function setMode(mode, extra = {}) {
 function renderHint() {
   const h = $('#hint'); h.replaceChildren();
   let msg = '';
-  if (state.mode === 'place' && state.sel.place) msg = `Tap where ${state.sel.place}'s label is`;
+  if (state.mode === 'place' && state.sel.place) msg = isSams() && !SAMS_RE.test(state.sel.place) ? `Tap where aisle ${state.sel.place} is` : `Tap where ${state.sel.place}'s label is`;
   else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
-  else if (state.mode === 'fix') msg = state.sel.fixKind === 'aisle' ? `Tap where ${state.sel.addCode}'s label would be, at the end of its shelf${state.sel.addFor !== state.sel.addCode ? ` (${state.sel.addFor} is its back)` : ''}` : 'Tap the spot on the map where you found it';
+  else if (state.mode === 'fix') msg = state.sel.fixKind === 'aisle' && isSams() ? `Tap where aisle ${state.sel.addCode} is on the map. Its items go there.` : state.sel.fixKind === 'aisle' ? `Tap where ${state.sel.addCode}'s label would be, at the end of its shelf${state.sel.addFor !== state.sel.addCode ? ` (${state.sel.addFor} is its back)` : ''}` : 'Tap the spot on the map where you found it';
   else if (state.mode === 'here') msg = 'Tap where you are now. The rest of the route is planned from there.';
   else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
   else if (state.mode === 'paint') msg = `Painting ${state.sel.zone}: drag over the map. Two fingers move it.`;
@@ -1501,6 +1634,7 @@ function renderHint() {
   h.classList.add('on');
 }
 function go(step) {
+  if (!stepList().some(s => s[0] === step)) step = 'save';
   state.step = step; state.editing = true;
   if (state.mode !== 'pan') setMode('pan', { place: null, queue: false });
   if (state.tab !== 'maps') { state.tab = 'maps'; try { history.replaceState(null, '', '#maps'); } catch (e) { /* no matter */ } }
@@ -1509,9 +1643,12 @@ function go(step) {
   if (step === 'doors' && state.map) setMode('door');
 }
 function renderSteps() {
+  const steps = stepList().map(s => s[0]);
   for (const b of document.querySelectorAll('#steps button')) {
     b.setAttribute('aria-current', b.dataset.step === state.step ? 'step' : 'false');
     b.disabled = b.dataset.step !== 'map' && b.dataset.step !== 'save' && !state.map;
+    b.hidden = !steps.includes(b.dataset.step);
+    const n = b.querySelector('.n'); if (n) n.textContent = String(steps.indexOf(b.dataset.step) + 1);
   }
   $('#storeName').textContent = state.tab === 'help' ? '' : state.store.name || (state.map ? 'Unnamed store' : '');
   document.body.classList.toggle('hasmap', !!state.map);
@@ -1729,6 +1866,7 @@ const fixCode = raw => {
 // Is this aisle on the map: the label itself, or for an even number the back of the shelf before it
 function onMapCode(code) {
   if (!validCode(code)) return false;
+  if (isSams()) return state.marks.codes.some(c => c.c === code || c.c.startsWith(code + '-'));   // any section's label, or the aisle marked by hand
   const m = state.marks, p = pre(code), n = num(code), shelf = p + (n % 2 ? n : n - 1);
   return m.codes.some(c => c.c === code || c.c === shelf) || !!(m.zones.cells[p] && m.zones.cells[p].size);
 }
@@ -1775,7 +1913,7 @@ function voteAisle(reads) {
   const note = (rc.find(r => r.code === code && r.note) || {}).note || '';
   return { code, sec, check: check.join('; '), note };
 }
-// Spark marks each item of a batch with a coloured letter in a circle, left of the price: yellow A, light blue B
+// Spark marks each item of a batch with a coloured letter in a circle, left of the price: yellow A, light blue B, pink C
 function findBadges(img) {
   const W = img.naturalWidth, H = img.naturalHeight, bw = Math.max(16, Math.round(W * 0.16)), out = [];
   const dmin = W * 0.03, dmax = W * 0.09, band = 3000, pad = Math.ceil(dmax * 1.5);
@@ -1788,6 +1926,7 @@ function findBadges(img) {
       const r = d[p], gg = d[p + 1], b = d[p + 2];
       if (r >= 215 && gg >= 175 && gg <= 245 && b >= 60 && b <= 170 && r - b >= 70) lab[i] = 1;          // yellow: A
       else if (b >= 210 && gg >= 180 && gg <= 245 && r >= 70 && r <= 180 && b - r >= 45) lab[i] = 2;    // light blue: B
+      else if (r >= 200 && gg >= 80 && gg <= 150 && b >= 105 && b <= 175 && r - gg >= 80 && b - gg >= 10) lab[i] = 3;   // pink: C
     }
     const seen = new Uint8Array(bw * h), stack = new Int32Array(bw * h);
     for (let s0 = 0; s0 < bw * h; s0++) {
@@ -1806,7 +1945,7 @@ function findBadges(img) {
       let dark = 0, tot = 0;
       for (let y = Math.round(y0b + hh * 0.25); y <= y0b + hh * 0.75; y++) for (let x = Math.round(x0 + w * 0.3); x <= x0 + w * 0.7; x++) { const q = (y * bw + x) * 4; tot++; if (d[q] + d[q + 1] + d[q + 2] < 3 * 120) dark++; }
       if (!tot || dark / tot < 0.06) continue;
-      out.push({ y: cy, x: (x0 + x1) / 2, letter: L === 1 ? 'A' : 'B' });
+      out.push({ y: cy, x: (x0 + x1) / 2, letter: 'ABC'[L - 1] });
     }
   }
   // badges line up in one column; with several found, drop any that sit off it
@@ -1814,7 +1953,7 @@ function findBadges(img) {
   return out;
 }
 function parseOrder(lines, badges = []) {
-  const items = [], skip = /^(\$|perishable\b|shopping preview|start shopping|qty\b|substitut)|^[\W\d_]*$/i;
+  const items = [], skip = /^(\$|perishable\b|shopping preview|start shopping|qty\b|substitut)|^(show|hide) map\s*$|^[\W\d_]*$/i;
   const gaps = []; for (let i = 1; i < lines.length; i++) { const g = lines[i].y - lines[i - 1].y; if (g > 0 && g < 200) gaps.push(g); }
   gaps.sort((a, b) => a - b);
   const lineGap = gaps.length ? gaps[gaps.length >> 2] : 30;           // spacing inside an item's name; between items is wider
@@ -2072,12 +2211,13 @@ function getWalkGrid() {
   if (walkGrid && walkGrid.src === state.map.src) return walkGrid;
   isShelf(0, 0);
   const { d, w: W, h: H } = mapPix, C = 5, gw = Math.floor(W / C), gh = Math.floor(H / C), N = gw * gh, area = C * C;
-  const solid = new Uint16Array(N), white = new Uint16Array(N), ink = new Uint16Array(N);
+  const sams = isSams(), solid = new Uint16Array(N), white = new Uint16Array(N), ink = new Uint16Array(N), floor = sams ? new Uint16Array(N) : null;
   for (let y = 0; y < gh * C; y++) {
     const gy = (y / C) | 0;
     for (let x = 0; x < gw * C; x++) {
       const p = (y * W + x) * 4, v = (d[p] + d[p + 1] + d[p + 2]) / 3, i = gy * gw + ((x / C) | 0);
       if (v >= 252) white[i]++; else if (v >= 150 && v < 238) solid[i]++; else if (v < 150) ink[i]++;
+      else if (sams && d[p + 2] - d[p] >= 15) floor[i]++;            // Sam's Club's light blue floor
     }
   }
   const outside = new Uint8Array(N), q = [];
@@ -2088,9 +2228,11 @@ function getWalkGrid() {
     const i = q[t], x = i % gw;
     if (x > 0) seed(i - 1); if (x < gw - 1) seed(i + 1); if (i >= gw) seed(i - gw); if (i < N - gw) seed(i + gw);
   }
-  // shelves, fixtures and walls block a cell; the soft edges of label text don't
+  // shelves, fixtures and walls block a cell; the soft edges of label text don't.
+  // A Sam's Club map has a light blue floor and white shelves, so there white blocks too.
   const blocked = new Uint8Array(N);
-  for (let i = 0; i < N; i++) blocked[i] = outside[i] || (solid[i] >= area * 0.35 && ink[i] < 3) ? 1 : 0;
+  for (let i = 0; i < N; i++) blocked[i] = outside[i] || (sams && white[i] >= area * 0.35) || (solid[i] >= area * 0.35 && ink[i] < 3) ? 1 : 0;
+  if (sams) samsLettering(blocked, ink, floor, gw, gh, area);
   const R = 2, rowMax = new Uint8Array(N), near = new Uint8Array(N);
   for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { let m = 0; for (let k = Math.max(0, x - R); k <= Math.min(gw - 1, x + R) && !m; k++) m = blocked[y * gw + k]; rowMax[y * gw + x] = m; }
   for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { let m = 0; for (let k = Math.max(0, y - R); k <= Math.min(gh - 1, y + R) && !m; k++) m = rowMax[k * gw + x]; near[y * gw + x] = m; }
@@ -2109,6 +2251,23 @@ function getWalkGrid() {
   const ok = new Uint8Array(N); for (let i = 0; i < N; i++) ok[i] = comp[i] === main ? 1 : 0;
   walkGrid = { src: state.map.src, C, gw, gh, ok };
   return walkGrid;
+}
+// Sam's Club prints department names in big bold letters with a white outline, often across an aisle. The outline
+// is as white as a shelf, so it would read as one. Around bold letters, a cell is floor when floor shows within two
+// cells of it (between and inside the letters); letters printed over a shelf have no floor near them and stay shelf.
+function samsLettering(blocked, ink, floor, gw, gh, area) {
+  const N = gw * gh, bold = new Uint8Array(N);
+  for (let i = 0; i < N; i++) bold[i] = ink[i] >= area * 0.72 ? 1 : 0;
+  const spread = (src, R) => {                   // every cell within R cells of a marked one
+    const row = new Uint8Array(N), out = new Uint8Array(N);
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { let m = 0; for (let k = Math.max(0, x - R); k <= Math.min(gw - 1, x + R) && !m; k++) m = src[y * gw + k]; row[y * gw + x] = m; }
+    for (let y = 0; y < gh; y++) for (let x = 0; x < gw; x++) { let m = 0; for (let k = Math.max(0, y - R); k <= Math.min(gh - 1, y + R) && !m; k++) m = row[k * gw + x]; out[y * gw + x] = m; }
+    return out;
+  };
+  const zone = spread(bold, 3), hasFloor = new Uint8Array(N);
+  for (let i = 0; i < N; i++) hasFloor[i] = floor[i] >= 3 ? 1 : 0;
+  const floorNear = spread(hasFloor, 2);
+  for (let i = 0; i < N; i++) if (zone[i]) blocked[i] = floorNear[i] ? 0 : 1;
 }
 function snapCell(G, x, y) {                      // nearest walkable cell to a map point
   const cx = Math.min(G.gw - 1, Math.max(0, Math.floor(x / G.C))), cy = Math.min(G.gh - 1, Math.max(0, Math.floor(y / G.C)));
@@ -2173,9 +2332,33 @@ function walkPath(G, a, b) {                     // the cells of a shortest walk
   return out.reverse();
 }
 
+// Sam's Club: every aisle's section labels, by aisle, in section order, and aisles marked by hand (a code with no section)
+function samsLabels() {
+  const by = {}, marked = {};
+  for (const r of state.marks.codes) {
+    if (SAMS_RE.test(r.c)) (by[aisleOf(r.c)] = by[aisleOf(r.c)] || []).push({ k: secOf(r.c), x: r.x, y: r.y });
+    else marked[r.c] = { x: r.x, y: r.y };
+  }
+  for (const list of Object.values(by)) list.sort((a, b) => a.k - b.k);
+  return { by, marked };
+}
+// A section's label where it was read; between the two read labels either side of it; past the end of what was
+// read, on along the row from two labels a section apart there (up to three sections), or else at the nearest label.
+// Its stop is the floor right beside that point, which is the side of the row its section faces.
+function samsSpot(L, code, sec) {
+  const list = L.by[code] || [];
+  if (!list.length) return L.marked[code] ? { pt: [L.marked[code].x, L.marked[code].y], how: '' } : {};
+  const exact = list.find(r => r.k === sec);
+  if (exact) return { pt: [exact.x, exact.y], how: '' };
+  const lo = list.filter(r => r.k < sec), hi = list.filter(r => r.k > sec), a = lo[lo.length - 1], b = hi[0];
+  if (a && b) { const t = (sec - a.k) / (b.k - a.k); return { pt: [a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t], how: '' }; }
+  const end = a || b, dir = a ? -1 : 1, prev = list.find(r => r.k === end.k + dir), far = Math.abs(sec - end.k);
+  if (prev && far <= 3) return { pt: [end.x + (end.x - prev.x) * far, end.y + (end.y - prev.y) * far], how: '' };
+  return { pt: [end.x, end.y], how: far <= 1 ? '' : `${code}-${sec}'s label wasn't read, so it's at ${code}-${end.k}, the nearest one that was` };
+}
 // Where to stand for each item: beside the right face of its shelf, at its section.
 function placeItems(items) {
-  const m = state.marks, G = getWalkGrid();
+  const m = state.marks, G = getWalkGrid(), sams = isSams(), labels = sams ? samsLabels() : null;
   const byCode = new Map(), blockOf = new Map();
   for (const b of m.blocks) for (const c of b.codes) { blockOf.set(c, b); if (b.shelves && b.shelves[c]) byCode.set(c, b.shelves[c]); }
   const pitch = shelfPitch(), secPx = sectionPx(), askMin = ASK_LEN * pitch;
@@ -2190,6 +2373,7 @@ function placeItems(items) {
     if (learned) { pt = learned; how = 'where you found it before'; }
     else if (!code || !p) why = 'No aisle';
     else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
+    else if (sams) { const r = samsSpot(labels, code, it.sec); if (r.pt) { pt = r.pt; how = r.how; } else why = `${code} isn't on this map`; }
     else {
       const shelfCode = keyOf(code, p, n), r = byCode.get(shelfCode), b = blockOf.get(shelfCode), own = shelfCode === code && n % 2 === 0;
       if (r && b && (b.axis === 'h' || b.axis === 'v' || b.start)) {
@@ -2431,7 +2615,7 @@ async function findRoute({ from = null } = {}) {
     };
     o.busy = ''; o.note = ''; o.open = null; o.stale = false;
     if (o.result.startDoor >= 0) o.cameIn = o.result.startDoor;
-    const R = o.result, ft = shelfPitch() / 11.5;              // map pixels per foot: aisles are about 11.5 ft apart
+    const R = o.result, ft = pxPerFoot();
     logEvent('route', { from: from ? 'here' : 'door', stops: R.stops.length - keep.length, kept: keep.length, feet: Math.round(R.total / ft), spark: isFinite(R.app) ? Math.round(R.app / ft) : 0, best: Math.round(R.free / ft),
       start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)) });
   } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
@@ -2443,7 +2627,7 @@ function startFix(items, kind) { state.sel.fixIds = items.map(it => it.id); stat
 // The map labels odd numbers only, so an even aisle adds the odd shelf it's the back of.
 function addAisleFrom(it) {
   const code = fixCode(it.code), p = pre(code), n = num(code);
-  state.sel.addCode = p + (n % 2 ? n : n - 1); state.sel.addFor = code;
+  state.sel.addCode = isSams() ? code : p + (n % 2 ? n : n - 1); state.sel.addFor = code;
   startFix([it], 'aisle');
 }
 function addCodeAt(c, pt) {
@@ -2593,7 +2777,7 @@ function panelShop() {
         open ? el('div', { cls: 'acts' },
           el('button', { cls: 'btn alt small', text: 'Show on map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
           el('button', { cls: 'btn alt small', text: 'Not here?', on: { click: () => notHere(st) } }),
-          ...[...new Set(st.items.map(p => p.code).filter(c => validCode(c) && num(c) % 2 === 0 && shelfOf(c) !== c && onMapCode(c)))].map(c =>
+          ...[...new Set(st.items.map(p => p.code).filter(c => !isSams() && validCode(c) && num(c) % 2 === 0 && shelfOf(c) !== c && onMapCode(c)))].map(c =>
             el('button', { cls: 'btn alt small', text: `Mark where ${c} is`, on: { click: () => { state.sel.addCode = c; state.sel.addFor = c; startFix(st.items.filter(p => p.code === c).map(p => p.it), 'aisle'); } } })),
           !done ? el('button', { cls: 'btn alt small', text: "I'm here: plan the rest", on: { click: () => { markStop(st, true); findRoute({ from: { x: st.x, y: st.y } }); } } }) : null,
           pinned !== 'first' ? el('button', { cls: 'btn alt small', text: 'Do first', on: { click: () => setPin('first') } }) : null,
@@ -2687,16 +2871,18 @@ function renderProgress() {
 // ---------- map setup: one step per screen ----------
 // On a phone the map fills the screen and each step sits in a short deck under it: a line of what to do, the step's
 // own buttons, and a Back / Next bar that never scrolls away. Lists and rarely used tools open on demand.
-const STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['doors', 'Doors'], ['displays', 'Displays'], ['sections', 'Sections'], ['save', 'Finish']];
+const ALL_STEPS = [['map', 'Screenshots'], ['codes', 'Codes'], ['doors', 'Doors'], ['displays', 'Displays'], ['sections', 'Sections'], ['save', 'Finish']];
+// A Sam's Club map labels every section where it is, so it has no displays to paint and no section 1 ends to find
+const stepList = () => isSams() ? ALL_STEPS.filter(s => s[0] !== 'displays' && s[0] !== 'sections') : ALL_STEPS;
 function deckHead(title, status, help) {
-  const k = STEPS.findIndex(s => s[0] === state.step);
+  const steps = stepList(), k = steps.findIndex(s => s[0] === state.step);
   return el('div', { cls: 'deckhead' },
-    el('div', { cls: 'grow' }, el('span', { cls: 'stepof', text: `Step ${k + 1} of ${STEPS.length}` }), el('h2', { text: title })),
+    el('div', { cls: 'grow' }, el('span', { cls: 'stepof', text: `Step ${k + 1} of ${steps.length}` }), el('h2', { text: title })),
     status ? el('span', { cls: 'deckstat', text: status }) : null,
     help ? el('button', { cls: 'helpq', 'aria-label': 'Help with this step', text: '?', on: { click: () => openHelp(help) } }) : null);
 }
 function deckFoot(next, opts = {}) {
-  const k = STEPS.findIndex(s => s[0] === state.step), prev = STEPS[k - 1], nx = STEPS[k + 1];
+  const steps = stepList(), k = steps.findIndex(s => s[0] === state.step), prev = steps[k - 1], nx = steps[k + 1];
   return el('div', { cls: 'deckfoot' },
     prev ? el('button', { cls: 'btn alt', 'aria-label': 'Back to ' + prev[1], text: '←', on: { click: () => go(prev[0]) } }) : el('button', { cls: 'btn alt', text: 'Maps', on: { click: () => { flushSave(); state.editing = false; setTab('maps'); } } }),
     next || (nx ? el('button', { cls: 'btn go grow', text: (opts.label || 'Looks good, next') + ': ' + nx[1] + ' →', disabled: opts.disabled ? true : undefined, on: { click: () => go(nx[0]) } }) : null));
@@ -2713,7 +2899,8 @@ function panelMap() {
   if (b && b.error) out.push(el('div', { cls: 'card warn' }, el('b', { text: "The map didn't build" }), el('p', { text: b.error })));
   const built = state.map && b && b.done;
   if (built) {
-    out.push(el('p', { cls: 'facts' }, el('b', { text: `${b.placed} of ${b.total}` }), ' screenshots lined up · ', el('b', { text: String(b.codes) }), ' aisle codes · ', el('b', { text: String(state.marks.review.length) }), ' to place by hand'));
+    if (b.sams) out.push(el('p', { cls: 'facts' }, el('b', { text: `${b.placed} of ${b.total}` }), ' screenshots lined up · ', el('b', { text: String(b.codes) }), ' section labels in ', el('b', { text: String(Object.keys(samsLabels().by).length) }), " aisles · Sam's Club map"));
+    else out.push(el('p', { cls: 'facts' }, el('b', { text: `${b.placed} of ${b.total}` }), ' screenshots lined up · ', el('b', { text: String(b.codes) }), ' aisle codes · ', el('b', { text: String(state.marks.review.length) }), ' to place by hand'));
     if (b.cuts && b.cuts.length && !b.cutsOk) {
       const where = [...new Set(b.cuts.map(c => c.where))], said = where.length > 1 ? where.slice(0, -1).join(', ') + ' and ' + where[where.length - 1] : where[0];
       out.push(el('div', { cls: 'card warn' },
@@ -2728,20 +2915,21 @@ function panelMap() {
     if (b.flagged.length) notes.push(`Check screenshot ${b.flagged.join(', ')}: its overlap doesn't match its neighbours perfectly.`);
     if (b.pinned) notes.push(`The blue item pin was painted out of ${b.pinned} screenshot${b.pinned === 1 ? '' : 's'}.`);
     if (b.buttons) notes.push(`${b.buttons} leftover zoom button${b.buttons === 1 ? ' was' : 's were'} painted out.`);
+    if (b.tidied) notes.push(`${b.tidied} label${b.tidied === 1 ? '' : 's'} that sat well away from the rest of ${b.tidied === 1 ? 'its' : 'their'} aisle ${b.tidied === 1 ? 'was' : 'were'} left off as misread.`);
     out.push(more('Details, or start over', ...notes.map(t => el('p', { cls: 'note', text: t })),
       el('p', { cls: 'note', text: 'To start over, choose a new set of screenshots and build again. Your marks on this map start over too.' }), shotPicker('Choose new screenshots', 'btn alt')));
     out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Looks good, next: Codes \u2192', on: { click: () => { b.cutsOk = true; go('codes'); } } })));
     return out;
   }
   if (state.map) {
-    out.push(el('p', { cls: 'facts' }, el('b', { text: String(state.marks.codes.length) }), ' aisle codes on this map.'),
+    out.push(el('p', { cls: 'facts' }, el('b', { text: String(state.marks.codes.length) }), isSams() ? " section labels on this Sam's Club map." : ' aisle codes on this map.'),
       more('Rebuild from new screenshots', el('p', { cls: 'note', text: 'Your marks on this map start over.' }), shotPicker('Choose screenshots', 'btn alt')));
     if (state.shots.length) out.push(el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: `${state.shots.length} screenshots ready.` }), el('button', { cls: 'btn small', text: 'Build again', on: { click: () => hasMarks() ? confirmRebuild() : buildMap() } })));
     out.push(deckFoot());
     return out;
   }
   if (!state.shots.length) {
-    out.push(el('p', { text: 'Screenshot the store map in the Walmart app, zoomed in so the aisle labels are easy to read. Work across in rows, overlapping each shot by about a third.' }),
+    out.push(el('p', { text: "Screenshot the store map, zoomed in so the aisle labels are easy to read: the Walmart app's store map, or for a Sam's Club the map in Spark's Find Item. Work across in rows, overlapping each shot by about a third." }),
       deckFoot(el('div', { cls: 'grow row' }, shotPicker('Choose screenshots', 'btn go grow'), el('button', { cls: 'btn alt', text: 'How?', on: { click: () => openHelp('mapshots') } }))));
     return out;
   }
@@ -2771,8 +2959,9 @@ function cropTools() {
 }
 
 function panelCodes() {
-  const m = state.marks, partly = m.codes.filter(r => r.st === 'p');
-  const out = [deckHead('Aisle codes', `${m.codes.length} on the map`, 'setup')];
+  const m = state.marks, partly = m.codes.filter(r => r.st === 'p'), sams = isSams();
+  const codeOk = v => sams ? SAMS_RE.test(v) || /^[A-Z]{1,4}\d{1,3}$/.test(v) : /^[A-Z]{1,3}\d{1,3}$/.test(v), codeHint = sams ? 'Labels look like F8-3, or F8 for a whole aisle' : 'Codes look like A13 or AP11';
+  const out = [deckHead(sams ? 'Section labels' : 'Aisle codes', `${m.codes.length} on the map`, 'setup')];
   const sc = state.sel.code && codeOf(state.sel.code);
   if (sc) {
     const nameIn = el('input', { type: 'text', value: sc.c, 'aria-label': 'Rename code', autocapitalize: 'characters', size: 5 });
@@ -2782,11 +2971,11 @@ function panelCodes() {
       el('div', { cls: 'row' },
         sc.st === 'p' ? el('button', { cls: 'btn small', text: 'Looks right', on: { click: () => { pushUndo(); sc.st = 'u'; const nx = m.codes.find(r => r.st === 'p'); state.sel.code = nx ? nx.c : null; if (nx) centerOn(nx.x, nx.y, Math.max(state.view.s, 0.9)); afterChange(); } } }) : null,
         el('button', { cls: 'btn alt small', text: 'Move', on: { click: () => setMode('place', { place: sc.c, queue: false }) } }),
-        el('button', { cls: 'btn alt small', text: 'Draw its shelf', on: { click: () => setMode('shelfbox', { fixCode: sc.c }) } }),
+        sams ? null : el('button', { cls: 'btn alt small', text: 'Draw its shelf', on: { click: () => setMode('shelfbox', { fixCode: sc.c }) } }),
         el('button', { cls: 'btn danger small', text: 'Delete', on: { click: () => { pushUndo(); m.codes = m.codes.filter(r => r !== sc); state.sel.code = null; afterChange(); } } })),
       more('Rename', el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn alt small', text: 'Rename', on: { click: () => {
         const v = nameIn.value.trim().toUpperCase();
-        if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+        if (!codeOk(v)) { flash(codeHint); return; }
         if (v !== sc.c && codeOf(v)) { flash(`${v} is already on the map`); return; }
         pushUndo(); sc.c = v; m.review = m.review.filter(x => x !== v); state.sel.code = v; afterChange();
       } } })))));
@@ -2797,7 +2986,10 @@ function panelCodes() {
     el('div', { cls: 'row' },
       m.review.length ? el('button', { cls: 'btn' + (state.mode === 'place' ? ' on' : ''), text: state.mode === 'place' ? `Placing ${state.sel.place || ''}` : `Place ${m.review[0]}`, on: { click: () => setMode('place', { place: m.review[0], queue: true }) } }) : null,
       partly.length ? el('button', { cls: 'btn alt', text: `Check ${partly[0].c}`, on: { click: () => { const r = partly[0]; state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }) : null));
-  if (!m.review.length && !partly.length && !sc && !state.sel.unlOn) out.push(el('p', { text: 'Every code the reader found is on the map. Red dots were read, blue ones you placed. Tap a dot to move or rename it.' }));
+  if (sams && !sc) {
+    const L = samsLabels(), aisles = Object.keys(L.by).length;
+    out.push(el('p', {}, el('b', { text: `${m.codes.length} section labels in ${aisles} aisles.` }), ' A section between two labels that were read is placed between them, so not every label needs reading. Red dots were read, blue ones you placed. Tap a dot to move, rename or delete it.'));
+  } else if (!m.review.length && !partly.length && !sc && !state.sel.unlOn) out.push(el('p', { text: 'Every code the reader found is on the map. Red dots were read, blue ones you placed. Tap a dot to move or rename it.' }));
   const unl = !m.review.length && !sc ? unlList() : [];
   if (unl.length || state.sel.unlOn) {
     const n = unl.length, i = state.sel.unl;
@@ -2838,20 +3030,21 @@ function panelCodes() {
           el('button', { cls: 'linkbtn', text: 'The rest aren\'t aisles', on: { click: () => dismiss(unl.slice(i).map(x => x.key)) } }))));
     }
   }
-  const quickIn = el('input', { type: 'text', placeholder: 'Missing aisle, like A33', 'aria-label': 'Missing aisle', autocapitalize: 'characters', size: 12 });
+  const quickIn = el('input', { type: 'text', placeholder: sams ? 'Missing aisle, like H1' : 'Missing aisle, like A33', 'aria-label': 'Missing aisle', autocapitalize: 'characters', size: 12 });
   const addQuick = () => {
     const v = quickIn.value.trim().toUpperCase();
-    if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+    if (!codeOk(v)) { flash(codeHint); return; }
+    if (sams) { if (codeOf(v)) { flash(`${v} is already on the map`); const r = codeOf(v); centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); } else setMode('place', { place: v, queue: false }); return; }
     const n = num(v), odd = pre(v) + (n % 2 ? n : n - 1), c = n % 2 === 0 && codeOf(odd) ? v : odd;    // an even aisle whose odd one is placed: its own shelf, like a wall
     if (codeOf(c)) { flash(`${c} is already on the map`); const r = codeOf(c); centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); return; }
     setMode('place', { place: c, queue: false });
   };
   quickIn.addEventListener('keydown', e => { if (e.key === 'Enter') addQuick(); });
   if (!sc && !m.review.length && !partly.length && !state.sel.unlOn) out.push(el('div', { cls: 'row' }, quickIn, el('button', { cls: 'btn alt small', text: 'Add and place', on: { click: addQuick } })));
-  const find = el('input', { type: 'text', placeholder: 'Like A13', 'aria-label': 'Find a code', autocapitalize: 'characters', size: 8 });
-  const doFind = () => { const c = find.value.trim().toUpperCase(), r = codeOf(c); if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
+  const find = el('input', { type: 'text', placeholder: sams ? 'Like F8-3 or F8' : 'Like A13', 'aria-label': 'Find a code', autocapitalize: 'characters', size: 8 });
+  const doFind = () => { let c = find.value.trim().toUpperCase(), r = codeOf(c); if (!r && sams) { r = m.codes.find(x => aisleOf(x.c) === c); if (r) c = r.c; } if (r) { state.sel.code = c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } else flash(c ? `${c} isn't on the map yet` : 'Type a code'); };
   find.addEventListener('keydown', e => { if (e.key === 'Enter') doFind(); });
-  const addIn = el('input', { type: 'text', placeholder: 'Like Y11', 'aria-label': 'New code', autocapitalize: 'characters', size: 8 });
+  const addIn = el('input', { type: 'text', placeholder: sams ? 'Like F8-3' : 'Like Y11', 'aria-label': 'New code', autocapitalize: 'characters', size: 8 });
   const lists = [];
   if (m.review.length) {
     const list = el('div', { cls: 'chips' });
@@ -2868,11 +3061,11 @@ function panelCodes() {
     el('div', { cls: 'row' }, find, el('button', { cls: 'btn alt small', text: 'Find', on: { click: doFind } })),
     el('div', { cls: 'row' }, addIn, el('button', { cls: 'btn alt small', text: 'Add and place', on: { click: () => {
       const v = addIn.value.trim().toUpperCase();
-      if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
+      if (!codeOk(v)) { flash(codeHint); return; }
       setMode('place', { place: v, queue: false });
     } } })),
     ...lists,
-    el('p', { cls: 'note', text: 'The map labels only odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3. The Dots button by the map hides the dots so you can read the labels under them.' })));
+    el('p', { cls: 'note', text: sams ? "A Sam's Club map labels every section, so F8-3 is aisle F8, section 3. For an aisle the screenshots didn't reach, add its code alone (like H1) and tap where it is: its items go there until its labels are on the map. The Dots button by the map hides the dots so you can read the labels under them." : 'The map labels only odd numbers. An even code is the back of the shelf one lower, so J4 is the back of J3. The Dots button by the map hides the dots so you can read the labels under them.' })));
   out.push(deckFoot(null, { label: m.review.length || partly.length ? 'Next' : 'Looks good, next' }));
   return out;
 }
@@ -2889,6 +3082,16 @@ function panelDoors() {
 }
 
 // The typical step from one shelf to the next: the yardstick for spacing sections and for "long enough to ask about"
+// Map pixels per foot. Walmart aisles are about 11.5 feet apart. A Sam's Club section box is about 8 feet of racking:
+// its boxes are twice as wide as deep, and a rack is about 4 feet deep.
+function pxPerFoot() {
+  if (isSams()) {
+    const steps = [];
+    for (const list of Object.values(samsLabels().by)) for (let i = 1; i < list.length; i++) if (list[i].k - list[i - 1].k === 1) steps.push(Math.hypot(list[i].x - list[i - 1].x, list[i].y - list[i - 1].y));
+    if (steps.length) return median(steps) / 8;
+  }
+  return shelfPitch() / 11.5;
+}
 function shelfPitch() {
   const steps = [];
   for (const b of state.marks.blocks) if (b.shelves && (b.axis === 'h' || b.axis === 'v')) {
@@ -2940,7 +3143,7 @@ function secInfo(shelf) {                       // everything the Sections dialo
   return { b, est, manual, seen, pending: (m.secPending || {})[shelf] || null, count: secCountFor(shelf, b, len) };
 }
 function learnSections(items) {
-  if (!settings.learnSections || !state.map) return;
+  if (!settings.learnSections || !state.map || isSams()) return;     // Sam's Club labels every section, so there's nothing to learn
   const m = state.marks, order = state.order.log ? state.order.log.id : '', top = {}, evenTop = {};
   for (const it of items) {
     if (it.check || !(it.sec >= 1 && it.sec < 100)) continue;
@@ -3165,7 +3368,7 @@ function wallGaps() {
 }
 function unlList() {
   const m = state.marks;
-  if (!state.map) return [];
+  if (!state.map || isSams()) return [];       // every Sam's Club shelf carries its own labels
   if (m.codes.length && m.blocksSig !== blockSig(m.codes)) { try { regroup(); } catch (e) { /* the older groups will do */ } }
   const key = [state.store.id, state.map.w, m.codes.length, m.blocksSig, (m.notAisles || []).length, Object.keys(m.shelfFix || {}).length].join('|');
   if (!state.unl || state.unl.key !== key) state.unl = { key, list: unlabeledShelves() };
@@ -3306,8 +3509,8 @@ function panelSave() {
   out.push(el('ul', { cls: 'checks' },
     line(!m.review.length, m.review.length ? `${m.review.length} codes still to place` : 'All codes placed', 'codes'),
     line(m.doors.length > 0, m.doors.length ? `${m.doors.length} door${m.doors.length === 1 ? '' : 's'}` : 'No doors marked', 'doors'),
-    line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} section ends answered`, 'sections'),
-    (() => { const n = unlList().length; return line(!n, n ? `${n} shel${n === 1 ? 'f' : 'ves'} with no aisle code to check` : 'Every long shelf has a code', 'codes'); })()));
+    isSams() ? null : line(runs.length > 0 && runs.every(b => b.start), `${runs.filter(b => b.start).length} of ${runs.length} section ends answered`, 'sections'),
+    isSams() ? null : (() => { const n = unlList().length; return line(!n, n ? `${n} shel${n === 1 ? 'f' : 'ves'} with no aisle code to check` : 'Every long shelf has a code', 'codes'); })()));
   out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Share map file (backup)', on: { click: () => shareOpenMap() } }),
     el('button', { cls: 'btn alt small', text: 'Save picture', on: { click: exportPng } })));
   out.push(deckFoot(el('button', { cls: 'btn go grow', text: 'Shop with this map', on: { click: () => { flushSave(); state.editing = false; setTab('shop'); } } })));
@@ -3357,6 +3560,7 @@ function serialize(withImage) {
   const m = state.marks;
   return {
     v: 2, app: 'shopping-for-strangers', name: state.store.name || 'Unnamed store', saved: Date.now(),
+    ...(m.kind === 'sams' ? { kind: 'sams' } : {}),
     map: { asset: state.map.asset || null, w: state.map.w, h: state.map.h, clean: 1, built: state.map.built || Date.now() },
     codes: m.codes.map(r => [r.c, Math.round(r.x * 10) / 10, Math.round(r.y * 10) / 10, r.st]),
     review: m.review, doors: m.doors, fixes: m.fixes || {},
@@ -3372,6 +3576,7 @@ const pt2 = p => Array.isArray(p) && p.length === 2 && p.every(v => isFinite(+v)
 const secNums = o => Object.fromEntries(Object.entries(o || {}).filter(([k, v]) => /^[A-Z]{1,3}\d{1,3}$/.test(k) && Number.isInteger(+v) && +v >= 1 && +v < 100).map(([k, v]) => [k, +v]));
 function deserialize(d) {
   const marks = unpack({
+    kind: d.kind === 'sams' ? 'sams' : '',
     codes: (d.codes || []).map(([c, x, y, st]) => ({ c: String(c), x: +x, y: +y, st: String(st || 'r') })),
     review: (d.review || []).map(String), doors: (d.doors || []).map(pt2).filter(Boolean),
     checkouts: (Array.isArray(d.checkouts) ? d.checkouts : d.checkout ? [d.checkout] : []).filter(r => Array.isArray(r) && r.length === 4).map(r => r.map(Number)),
@@ -3420,7 +3625,7 @@ async function listStores() {
   try {
     const all = await DB.all('stores'), recent = recentIds();
     storeList = all.map(([id, d]) => ({ id, name: String(d.name || 'Unnamed store'), saved: +d.saved || 0, built: +(d.map && d.map.built) || +d.saved || 0,
-      codes: (d.codes || []).length, doors: (d.doors || []).length, thumb: typeof d.thumb === 'string' && d.thumb.startsWith('data:image/') ? d.thumb : '', sample: !!d.sample }))
+      codes: d.kind === 'sams' ? new Set((d.codes || []).map(r => aisleOf(r[0]))).size : (d.codes || []).length, doors: (d.doors || []).length, thumb: typeof d.thumb === 'string' && d.thumb.startsWith('data:image/') ? d.thumb : '', sample: !!d.sample }))
       .sort((a, b) => { const ra = recent.indexOf(a.id), rb = recent.indexOf(b.id); return (ra < 0 ? 1e9 : ra) - (rb < 0 ? 1e9 : rb) || b.saved - a.saved; });
   } catch (e) { storeList = []; storageNote = 'This browser is not letting the app save anything. Private browsing can do that.'; }
   if (viewKind() === 'page') renderPage();
@@ -3695,6 +3900,14 @@ function pageHelp() {
       step(5, 'Sections', ['The app outlines one aisle, longer fixture or painted display strip at a time. Tap the end where section 1 (or display 1) is and it moves to the next. Small squares, single pallets and small produce tables are left out: they hold a section or two, so their items go to the middle.', "Not sure which end? Look up an item from that shelf in the Walmart app. Its section number and pin show which end is low. In a hurry? Answer the rest sets every left-right one, or every up-down one, in one tap.", 'Gold 1s mark the ends you have answered. If they cover the aisle labels, tap Dots by the map to hide them; tap it again to bring them back.', "Optional: Sections in these aisles (or More, Section counts for every aisle) takes the number of sections you counted in the store. Without one, each aisle's count is estimated from its length, about 4 feet a section, and raised whenever an order shows a higher section (Settings, Learn section counts)."], 'clip-sections', 'Answering which end of each shelf group is section 1'),
       step(6, 'Finish', 'Check the list, then tap Shop with this map. Share the map file somewhere safe as a backup.')),
 
+    sec('sams', "Sam's Club maps",
+      p("A Sam's Club map labels every section where it sits: F8-3 is aisle F8, section 3, and each side of a shelf row has its own aisle code. The app sees those labels when it builds the map and sends each item to its own section's label, so there are no section ends to answer and no displays to paint. Setup is just Screenshots, Codes and Doors."),
+      el('ol', {},
+        li(b('Screenshots. '), "Open any item's Find Item map in Spark and zoom in until labels like F8-3 are easy to read. Work across in rows as for a Walmart map, overlapping each shot with the last. Stretches with few labels, like the registers or produce, still need to share at least one label with a neighbouring shot."),
+        li(b('Edges. '), "Keep the same zoom for every shot; a shot at another zoom is left out. If Spark won't scroll a stretch along a wall into view at that zoom, that stretch is left off the map, and you can add its aisles by hand when an order needs them (next)."),
+        li(b('Codes. '), "Not every label needs reading: a section between two labels that were read is placed between them, and one just past the last label read carries on along the row. If an order has an aisle that isn't on the map at all, the route lists it under Not on the route. Tap its Add button (Add F22 to the map, say), then tap where that aisle is. Its items go there from then on, for every order.")),
+      p("Sam's Club section boxes are about 8 feet of racking, so walking distances are measured from them.")),
+
     sec('order', 'Taking the order screenshots',
       fig('help/order-shots.svg', 'Left: one long scrolling screenshot of the whole item list. Right: three screenshots, each sharing a strip of the list with the one before.', 'One long screenshot on Android, or overlapping screenshots on iPhone.'),
       p("Open the order's Shopping Preview in Spark, the list that shows each item's aisle and section. Cover the whole list from the first item to the last."),
@@ -3786,7 +3999,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.7.3';
+const APP_VERSION = '1.8.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3803,5 +4016,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
