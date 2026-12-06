@@ -1648,11 +1648,12 @@ async function readOrder(files, { merge = false } = {}) {
 function mergeItems(fresh) {
   const o = state.order, words = s => new Set((s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(w => w.length > 1).slice(0, 8));
   const same = (a, b) => {
-    if (fixCode(a.code) !== fixCode(b.code) || +a.sec !== +b.sec) return false;
+    if (+a.sec !== +b.sec) return false;
     const A = words(a.name), B = words(b.name);
-    if (!A.size || !B.size) return true;
     let k = 0; for (const w of A) if (B.has(w)) k++;
-    return k / Math.min(A.size, B.size) >= 0.6;
+    const share = A.size && B.size ? k / Math.min(A.size, B.size) : null;
+    if (fixCode(a.code) === fixCode(b.code)) return share === null || share >= 0.6;
+    return share !== null && k >= 3 && share >= 0.8;      // same name and section: the aisle was misread in one of the two reads
   };
   const used = new Set(), added = [], t = Date.now();
   for (const it of fresh) {
@@ -1737,7 +1738,15 @@ function readCode(raw) {
   const m = t.match(/^([A-Z]{1,3})(.*)$/);
   if (!m) return { code: t || '?', note: '' };
   const p = m[1], rest = m[2];
-  if (!/^[0-9OIL|!]+$/.test(rest)) return { code: p + (rest.replace(/[^0-9?]/g, '?') || '?'), note: '' };   // an unclear character: you check it
+  // A digit read as a look-alike letter ("ACS" for AC5, "A1S" for A15): taken only if that makes an aisle on this map
+  const look = r => r.replace(/O/g, '0').replace(/[IL|!]/g, '1').replace(/S/g, '5').replace(/Z/g, '2').replace(/B/g, '8').replace(/G/g, '6');
+  if (!/^[0-9OIL|!]+$/.test(rest)) {
+    for (let k = 0; k <= 2 && k < p.length; k++) {
+      const p2 = p.slice(0, p.length - k), r2 = p.slice(p.length - k) + rest;
+      if (r2 && /^[0-9OILSZBG|!]+$/.test(r2) && onMapCode(p2 + look(r2))) return { code: p2 + look(r2), note: `read as ${p + rest}` };
+    }
+    return { code: p + (rest.replace(/[^0-9?]/g, '?') || '?'), note: '' };   // an unclear character: you check it
+  }
   const digits = r => r.replace(/O/g, '0').replace(/[IL|!]/g, '1');
   const full = p + digits(rest);
   if (onMapCode(full) || rest.length === 1) return { code: full, note: '' };
@@ -2171,7 +2180,8 @@ function placeItems(items) {
   for (const b of m.blocks) for (const c of b.codes) { blockOf.set(c, b); if (b.shelves && b.shelves[c]) byCode.set(c, b.shelves[c]); }
   const pitch = shelfPitch(), secPx = sectionPx(), askMin = ASK_LEN * pitch;
   const maxSec = {}, maxDisp = {};
-  for (const it of items) { const p = pre(it.code), n = num(it.code); if (isNaN(n)) continue; const sh = p + (n % 2 ? n : n - 1); if (it.sec < 100 && !it.check) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); }
+  const keyOf = (code, p, n) => n % 2 === 0 && byCode.has(code) ? code : p + (n % 2 ? n : n - 1);
+  for (const it of items) { const c = fixCode(it.code), p = pre(c), n = num(c); if (isNaN(n)) continue; const sh = keyOf(c, p, n); if (it.sec < 100 && !it.check) maxSec[sh] = Math.max(maxSec[sh] || 0, it.sec); maxDisp[p] = Math.max(maxDisp[p] || 0, n); }
   const strips = Object.fromEntries(zoneStrips(pitch).map(z => [z.code, z]));
   const out = [];
   for (const it of items) {
@@ -2181,13 +2191,13 @@ function placeItems(items) {
     else if (!code || !p) why = 'No aisle';
     else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
     else {
-      const shelfCode = p + (n % 2 ? n : n - 1), r = byCode.get(shelfCode), b = blockOf.get(shelfCode);
+      const shelfCode = keyOf(code, p, n), r = byCode.get(shelfCode), b = blockOf.get(shelfCode), own = shelfCode === code && n % 2 === 0;
       if (r && b && (b.axis === 'h' || b.axis === 'v' || b.start)) {
         const H = b.axis === 'h' || (b.axis !== 'v' && (b.start === 'left' || b.start === 'right')), short = groupLen(b) < askMin;
         // odd faces the shelf below it in number, even the one above; with no neighbour, the side with more floor
         const other = n % 2 ? [p + (n - 2), -1, p + (n + 2), 1] : [p + (n + 1), -1, p + (n - 3), 1];
         let side = 0;
-        for (let k = 0; k < 4 && !side; k += 2) {
+        for (let k = 0; k < 4 && !side && !own; k += 2) {      // an even aisle on its own shelf: just the side with floor
           const o = byCode.get(other[k]); if (!o) continue;
           const toward = H ? Math.sign((o[1] + o[3]) - (r[1] + r[3])) : Math.sign((o[0] + o[2]) - (r[0] + r[2]));
           side = toward * (other[k + 1] === -1 ? 1 : -1);
@@ -2206,7 +2216,9 @@ function placeItems(items) {
         else if (!b.start && short) t = len / 2;                                      // a small fixture: its middle is close enough
         else t = st === 'right' || st === 'bottom' ? len - (sec - 0.5) * w : (sec - 0.5) * w;
         if (!b.start && !short) how = 'section 1 end not set';
-        if (it.sec < 100 && it.sec > cnt) how = `section ${it.sec} is past the ${cnt} this aisle should have, so it's at the far end`;
+        if (it.sec < 100 && it.sec > cnt) how = n % 2 === 0 && !own
+          ? `section ${it.sec} doesn't fit on the back of ${shelfCode} (about ${cnt} sections). If ${code} is its own shelf, like a wall, tap More, then Mark where ${code} is`
+          : `section ${it.sec} is past the ${cnt} this aisle should have, so it's at the far end`;
         const off = 14;
         pt = H ? [r[0] + t, side < 0 ? r[1] - off : r[3] + off] : [side < 0 ? r[0] - off : r[2] + off, r[1] + t];
       } else if (r) {                         // a small box or display: anywhere beside it
@@ -2508,6 +2520,16 @@ function renderNextbar() {
     el('button', { cls: 'btn alt small', text: 'Show', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
     el('button', { cls: 'btn go small', text: 'Got it', on: { click: () => markStop(st, true) } }));
 }
+// One note per kind of problem on a stop, with its sections listed together ("sections 22, 29 and 19 don't fit ...")
+function stopNotes(st) {
+  const groups = new Map(), and = a => a.length < 3 ? a.join(' and ') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1];
+  for (const p of st.items) {
+    if (!p.how) continue;
+    const m = p.how.match(/^section (\d+) /), k = p.code + '|' + (m ? p.how.slice(m[0].length) : p.how);
+    const g = groups.get(k) || { code: p.code, how: p.how, secs: [] }; if (m && !g.secs.includes(m[1])) g.secs.push(m[1]); groups.set(k, g);
+  }
+  return [...groups.values()].map(g => `${g.code}: ${g.secs.length > 1 ? g.how.replace(/^section \d+ doesn't fit/, `sections ${and(g.secs)} don't fit`).replace(/^section \d+ is past/, `sections ${and(g.secs)} are past`).replace("so it's at", "so they're at") : g.how}`);
+}
 function renderBusy() { const b = $('#routeBusy'); if (b) b.textContent = state.order.busy; }
 
 function panelShop() {
@@ -2565,12 +2587,14 @@ function panelShop() {
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
               p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null)),
             pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Done last' }) : null,
-            ...st.items.filter(p => p.how).map(p => el('span', { cls: 'note', text: `${p.code}: ${p.how}` })),
+            ...stopNotes(st).map(t => el('span', { cls: 'note', text: t })),
             ...st.items.filter(p => p.it.check).map(p => el('span', { cls: 'note bad', text: `Check: the ${p.it.check}` })))),
         el('button', { cls: 'btn alt small', text: open ? 'Less' : 'More', 'aria-expanded': String(open), 'aria-label': `More for stop ${k + 1}`, on: { click: () => { o.open = open ? null : key; renderPanel(); } } }),
         open ? el('div', { cls: 'acts' },
           el('button', { cls: 'btn alt small', text: 'Show on map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
           el('button', { cls: 'btn alt small', text: 'Not here?', on: { click: () => notHere(st) } }),
+          ...[...new Set(st.items.map(p => p.code).filter(c => validCode(c) && num(c) % 2 === 0 && shelfOf(c) !== c && onMapCode(c)))].map(c =>
+            el('button', { cls: 'btn alt small', text: `Mark where ${c} is`, on: { click: () => { state.sel.addCode = c; state.sel.addFor = c; startFix(st.items.filter(p => p.code === c).map(p => p.it), 'aisle'); } } })),
           !done ? el('button', { cls: 'btn alt small', text: "I'm here: plan the rest", on: { click: () => { markStop(st, true); findRoute({ from: { x: st.x, y: st.y } }); } } }) : null,
           pinned !== 'first' ? el('button', { cls: 'btn alt small', text: 'Do first', on: { click: () => setPin('first') } }) : null,
           pinned !== 'last' ? el('button', { cls: 'btn alt small', text: 'Do last', on: { click: () => setPin('last') } }) : null,
@@ -2793,10 +2817,10 @@ function panelCodes() {
       const add = () => {
         const v = nameIn.value.trim().toUpperCase();
         if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
-        const k = num(v), code = pre(v) + (k % 2 ? k : k - 1);
+        const k = num(v), odd = pre(v) + (k % 2 ? k : k - 1), code = k % 2 === 0 && codeOf(odd) ? v : odd;   // the odd one is elsewhere: this is its own shelf
         if (codeOf(code)) { flash(`${code} is already on the map`); return; }
         addCodeAt(code, { x: (c.r[0] + c.r[2]) / 2, y: (c.r[1] + c.r[3]) / 2 });
-        flash(`${code} added${code !== v ? ` (${v} is its back)` : ''}`);
+        flash(code === v && k % 2 === 0 ? `${code} added as its own shelf (not the back of ${odd})` : `${code} added${code !== v ? ` (${v} is its back)` : ''}`);
         const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5);
         afterChange();
       };
@@ -2815,7 +2839,7 @@ function panelCodes() {
   const addQuick = () => {
     const v = quickIn.value.trim().toUpperCase();
     if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
-    const n = num(v), c = pre(v) + (n % 2 ? n : n - 1);
+    const n = num(v), odd = pre(v) + (n % 2 ? n : n - 1), c = n % 2 === 0 && codeOf(odd) ? v : odd;    // an even aisle whose odd one is placed: its own shelf, like a wall
     if (codeOf(c)) { flash(`${c} is already on the map`); const r = codeOf(c); centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); return; }
     setMode('place', { place: c, queue: false });
   };
@@ -2897,7 +2921,10 @@ function sectionPx(b) {
 // and up are end caps and never count; nor do sections the reader wasn't sure of. A jump past half again what the aisle
 // should hold waits for a second order to confirm it, so one misread (9 read as 90) can't stretch an aisle.
 const SEC_JUMP = 1.5;
-const shelfOf = code => { const p = pre(code), n = num(code); return !p || isNaN(n) ? '' : p + (n % 2 ? n : n - 1); };
+// The map labels odd numbers, and an even aisle is normally the back of the odd shelf before it (J4 is the back of J3).
+// A wall has no back, though: an even aisle that was given its own shelf (Logan's meat wall, A32) is a shelf of its own.
+const ownShelf = code => num(code) % 2 === 0 && state.marks.blocks.some(b => b.shelves && b.shelves[code]);
+const shelfOf = code => { const p = pre(code), n = num(code); return !p || isNaN(n) ? '' : n % 2 === 0 && ownShelf(code) ? code : p + (n % 2 ? n : n - 1); };
 function secCountFor(shelf, b, len) {
   const m = state.marks, est = Math.max(2, Math.round(len / sectionPx(b))), manual = (m.secCount || {})[shelf] || 0;
   return Math.max(manual || est, settings.learnSections ? (m.secSeen || {})[shelf] || 0 : 0);
@@ -2911,11 +2938,17 @@ function secInfo(shelf) {                       // everything the Sections dialo
 }
 function learnSections(items) {
   if (!settings.learnSections || !state.map) return;
-  const m = state.marks, order = state.order.log ? state.order.log.id : '', top = {};
+  const m = state.marks, order = state.order.log ? state.order.log.id : '', top = {}, evenTop = {};
   for (const it of items) {
     if (it.check || !(it.sec >= 1 && it.sec < 100)) continue;
     const code = fixCode(it.code); if (!validCode(code)) continue;
-    const sh = shelfOf(code); if (sh) top[sh] = Math.max(top[sh] || 0, it.sec);
+    const sh = shelfOf(code); if (!sh) continue;
+    if (sh !== code && num(code) % 2 === 0) { (evenTop[sh] = evenTop[sh] || {})[code] = Math.max((evenTop[sh] || {})[code] || 0, it.sec); continue; }
+    top[sh] = Math.max(top[sh] || 0, it.sec);
+  }
+  for (const [sh, byCode] of Object.entries(evenTop)) {           // the back of an odd shelf: learn from it only if it fits
+    const info = secInfo(sh); if (!info) continue;
+    for (const n of Object.values(byCode)) if (n <= SEC_JUMP * Math.max(info.count, top[sh] || 0)) top[sh] = Math.max(top[sh] || 0, n);
   }
   let changed = false;
   for (const [sh, n] of Object.entries(top)) {
@@ -2940,16 +2973,16 @@ function secDialog(blocks, title) {
   const askMin = ASK_LEN * shelfPitch();
   for (const b of blocks) {
     if (!b.start && groupLen(b) < askMin) continue;      // small fixtures put their items in the middle; counts don't apply
-    const shelves = b.codes.filter(c => num(c) % 2 && secInfo(c));
+    const shelves = b.codes.filter(c => shelfOf(c) === c && secInfo(c));
     if (!shelves.length) continue;
     rows.push(el('b', { cls: 'secgroup', text: shelves.length === 1 ? shelves[0] : `${shelves[0]} to ${shelves[shelves.length - 1]}` }));
     for (const c of shelves) {
-      const i = secInfo(c), back = pre(c) + (num(c) + 1);
+      const i = secInfo(c), back = num(c) % 2 ? pre(c) + (num(c) + 1) : '';
       const inp = el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, max: 99, value: i.manual || '', placeholder: String(i.est), 'aria-label': `Sections in ${c}` });
       inputs.push([c, inp]);
       const now = i.manual ? `Counted ${i.manual}${i.count > i.manual ? `; an order showed ${i.count}, so ${i.count} is used` : ''}`
         : i.count > i.est ? `Using ${i.count}, seen in an order (map estimate ${i.est})` : `Map estimate ${i.est}`;
-      rows.push(el('div', { cls: 'secrow' }, el('span', { cls: 'grow' }, el('b', { text: `${c} / ${back}` }), el('span', { cls: 'note', text: now })), inp,
+      rows.push(el('div', { cls: 'secrow' }, el('span', { cls: 'grow' }, el('b', { text: back ? `${c} / ${back}` : `${c} (its own shelf)` }), el('span', { cls: 'note', text: now })), inp,
         i.seen ? el('button', { cls: 'linkbtn', text: 'Forget learned', on: { click: e => { pushUndo(); m.secSeen = { ...m.secSeen }; delete m.secSeen[c]; afterChange(); e.target.remove(); flash(`${c} no longer uses the learned number`); } } }) : null,
         i.pending ? el('span', { cls: 'pend' }, el('span', { cls: 'note bad', text: `An order showed section ${i.pending.n}, far past ${i.count}. Waiting for another order to confirm it.` }),
           el('button', { cls: 'btn alt small', text: `Use ${i.pending.n}`, on: { click: () => { pushUndo(); m.secSeen = { ...(m.secSeen || {}), [c]: i.pending.n }; m.secPending = { ...m.secPending }; delete m.secPending[c]; afterChange(); secDialog(blocks, title); } } }),
@@ -3585,6 +3618,7 @@ function pageHelp() {
       step('', 'From order to route', 'On the Shop tab, pick the store, choose your order screenshots and tap Find the route. The map draws the walk and the list shows the stops in order.', 'clip-shop', 'Reading an order and following the route'),
       el('ul', {},
         li(b('Got it '), 'checks off the next stop. Tap any stop in the list to check it off out of order.'),
+        li(b('Mark where A32 is '), "An even aisle is normally the back of the odd one before it (A32 behind A31). A wall has no back, so a wall like a meat department can be an even aisle of its own. If an even aisle's items were somewhere else entirely, tap More, then Mark where A32 is, and tap the end of its real shelf. Every order after that uses it."),
         li(b('Not here? '), "If an item wasn't where the app put it, tap More, then Not here?, then tap where you found it. The app remembers that spot for this store and uses it next time."),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
         li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
@@ -3664,7 +3698,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.2';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3681,5 +3715,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
