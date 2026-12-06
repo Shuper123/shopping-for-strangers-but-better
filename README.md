@@ -8,7 +8,7 @@ On a phone, add it to the home screen (Safari: Share, Add to Home Screen; Chrome
 
 ## How it works
 
-1. **Make a map of each store, once.** Take overlapping screenshots of the store map in the Walmart app. The app lines them up, reads the aisle labels and walks you through marking doors, self-checkouts and which end of each shelf is section 1. Or open a map file another driver shared.
+1. **Make a map of each store, once.** Take overlapping screenshots of the store map in the Walmart app (for a Sam's Club, the map in Spark's Find Item). The app lines them up, reads the aisle labels and walks you through marking doors, self-checkouts and which end of each shelf is section 1. Or open a map file another driver shared.
 2. **Screenshot the order** in Spark's Shopping Preview: one long scrolling screenshot on Android, or several overlapping ones on iPhone.
 3. **Follow the route.** Items are read for aisle, section, batch letter (A/B) and the Perishable tag. The route can keep cold items for last, start and end at any door, the pickup area or a self-checkout, and re-plan from wherever you are. If an item isn't where the map says, tap where you found it and the map remembers.
 

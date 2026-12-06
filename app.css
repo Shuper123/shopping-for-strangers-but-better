@@ -126,7 +126,7 @@ details.past{margin-top:14px}
 .list.events li .note{flex:none;min-width:64px}
 .dialog .card.big > p{margin:6px 0}
 .letter{display:inline-grid;text-decoration:none;place-items:center;min-width:22px;height:22px;padding:0 5px;border-radius:11px;font-size:12px;font-weight:800;color:#111;flex:none}
-.letter.A{background:#ffc83d}.letter.B{background:#8fd3ff}.letter.C{background:#b9f0a0}.letter.D{background:#f5b3e0}
+.letter.A{background:#ffc83d}.letter.B{background:#8fd3ff}.letter.C{background:#f2899f}.letter.D{background:#b9f0a0}
 .linkbtn{background:none;border:0;color:var(--mute);text-decoration:underline;font:inherit;font-size:13px;padding:8px 4px;cursor:pointer;min-height:40px}
 .stat{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .stat div{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 10px}
