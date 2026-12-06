@@ -2812,14 +2812,17 @@ function panelCodes() {
         el('button', { cls: 'btn alt small', text: 'None are aisles', on: { click: () => dismiss(unl.map(c => c.key)) } }),
         el('button', { cls: 'btn alt small', text: 'Hide', on: { click: () => { state.sel.unlOn = false; renderPanel(); draw(); } } }))));
     else {
-      const c = unl[i], nameIn = el('input', { type: 'text', placeholder: 'Its code, like A29', 'aria-label': 'Aisle code for this shelf', autocapitalize: 'characters', size: 10 });
+      const c = unl[i], nameIn = el('input', { type: 'text', placeholder: 'Its code, like A29', 'aria-label': 'Aisle code for this shelf', autocapitalize: 'characters', size: 10, value: c.sug || '' });
       const next = () => { state.sel.unl = i + 1 < n ? i + 1 : null; if (state.sel.unl != null) showRect(unl[state.sel.unl].r, 0.5); renderPanel(); draw(); };
       const add = () => {
         const v = nameIn.value.trim().toUpperCase();
         if (!/^[A-Z]{1,3}\d{1,3}$/.test(v)) { flash('Codes look like A13 or AP11'); return; }
         const k = num(v), odd = pre(v) + (k % 2 ? k : k - 1), code = k % 2 === 0 && codeOf(odd) ? v : odd;   // the odd one is elsewhere: this is its own shelf
         if (codeOf(code)) { flash(`${code} is already on the map`); return; }
-        addCodeAt(code, { x: (c.r[0] + c.r[2]) / 2, y: (c.r[1] + c.r[3]) / 2 });
+        if (c.sug && code === c.sug) {                    // the stretch of wall found between its neighbours is its shelf
+          pushUndo(); m.shelfFix = { ...(m.shelfFix || {}), [code]: c.r.map(Math.round) };
+          addCodeAt(code, c.end);
+        } else addCodeAt(code, { x: (c.r[0] + c.r[2]) / 2, y: (c.r[1] + c.r[3]) / 2 });
         flash(code === v && k % 2 === 0 ? `${code} added as its own shelf (not the back of ${odd})` : `${code} added${code !== v ? ` (${v} is its back)` : ''}`);
         const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5);
         afterChange();
@@ -2827,7 +2830,7 @@ function panelCodes() {
       nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
       if (state.sel.shownUnl !== c.key) { state.sel.shownUnl = c.key; requestAnimationFrame(() => showRect(c.r, 0.5)); }
       out.push(el('div', { cls: 'card tight current' },
-        el('p', {}, el('b', { text: `Shelf ${i + 1} of ${n} with no code.` }), ' If it is an aisle, type its code.'),
+        el('p', {}, el('b', { text: `Shelf ${i + 1} of ${n} with no code.` }), c.sug ? ` Probably ${c.sug}: shelving along the wall between ${c.between[0]} and ${c.between[1]}. A wall has no back, so ${c.sug} would be its own shelf here, not the back of ${c.between[0]}. Check it, then tap Add.` : ' If it is an aisle, type its code.'),
         el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn small', text: 'Add', on: { click: add } })),
         el('div', { cls: 'links' },
           el('button', { cls: 'linkbtn', text: 'Not an aisle', on: { click: () => { const k = c.key; pushUndo(); m.notAisles = [...(m.notAisles || []), k]; afterChange(); const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5); renderPanel(); draw(); } } }),
@@ -3073,7 +3076,92 @@ function unlabeledShelves() {
     out.push({ r, o: cw >= ch ? 'h' : 'v', key: r.map(Math.round).join(',') });
   }
   const band = Math.max(40, pitch * 2);                                                                     // top to bottom, then left to right
-  return out.sort((a, b) => Math.floor(a.r[1] / band) - Math.floor(b.r[1] / band) || a.r[0] - b.r[0]);
+  out.sort((a, b) => Math.floor(a.r[1] / band) - Math.floor(b.r[1] / band) || a.r[0] - b.r[0]);
+  let gaps = []; try { gaps = wallGaps(); } catch (e) { /* the plain check still runs */ }
+  gaps = gaps.filter(g => !no.some(k => overlap(g.r, k) >= 0.5 * Math.min((g.r[2] - g.r[0]) * (g.r[3] - g.r[1]), (k[2] - k[0]) * (k[3] - k[1]))));
+  const big = g => (g.r[2] - g.r[0]) * (g.r[3] - g.r[1]);
+  return [...gaps, ...out.filter(c => !gaps.some(g => overlap(c.r, g.r) >= 0.3 * Math.min(big(g), (c.r[2] - c.r[0]) * (c.r[3] - c.r[1]))))];
+}
+// A wall has no back, so an even aisle on a wall is a run of shelving of its own, and the store map labels only odd
+// numbers. Logan's meat wall (A32) runs between the deli wall (A31) and the bakery (A33) with no label at all. Look for
+// that: two shelves labeled with consecutive odd numbers, lined up end to end, with a long stretch of unlabeled
+// shelving between them. It's offered as "probably A32" among the shelves with no aisle code.
+let outsideMask = null;
+function outsideCells() {                         // the white beyond the store's outer wall, on a coarse grid (4 px cells)
+  if (outsideMask && outsideMask.src === state.map.src) return outsideMask;
+  isShelf(0, 0);
+  const W = mapPix.w, H = mapPix.h, d = mapPix.d, f = 4, w = Math.floor(W / f), h = Math.floor(H / f), white = new Uint8Array(w * h), out = new Uint8Array(w * h), q = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let k = 0; for (let dy = 0; dy < f; dy += 2) for (let dx = 0; dx < f; dx += 2) { const p = ((y * f + dy) * W + x * f + dx) * 4; if (d[p] + d[p + 1] + d[p + 2] >= 3 * 251) k++; }
+    white[y * w + x] = k === 4 ? 1 : 0;
+  }
+  const seed = i => { if (white[i] && !out[i]) { out[i] = 1; q.push(i); } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  for (let t = 0; t < q.length; t++) { const i = q[t], x = i % w; if (x > 0) seed(i - 1); if (x < w - 1) seed(i + 1); if (i >= w) seed(i - w); if (i < w * (h - 1)) seed(i + w); }
+  outsideMask = { src: state.map.src, f, w, h, out };
+  return outsideMask;
+}
+function wallGaps() {
+  const m = state.marks; if (!state.map || !m.blocks.length) return [];
+  isShelf(0, 0);
+  const W = mapPix.w, H = mapPix.h, d = mapPix.d, pitch = shelfPitch(), minRun = Math.max(6, 0.15 * pitch), O = outsideCells(), out = [];
+  const shelfPx = (x, y) => { const p = (y * W + x) * 4, r = d[p], g = d[p + 1], b = d[p + 2], v = (r + g + b) / 3; return v >= 205 && v <= 236 && Math.max(r, g, b) - Math.min(r, g, b) < 12; };
+  const isOut = (x, y) => { const cx = Math.floor(x / O.f), cy = Math.floor(y / O.f); return cx < 0 || cy < 0 || cx >= O.w || cy >= O.h || O.out[cy * O.w + cx] === 1; };
+  const rects = {}; for (const b of m.blocks) for (const [c, r] of Object.entries(b.shelves || {})) rects[c] = r;
+  const claimed = [...Object.values(rects), ...Object.values(m.shelfFix || {})];
+  const free = (x, y) => !claimed.some(k => x >= k[0] - 3 && x <= k[2] + 3 && y >= k[1] - 3 && y <= k[3] + 3);
+  // which side of a shelf the store's outer wall is on (-1 or 1), if it's within a few aisles' width; 0 if neither
+  const wallSide = (r, va) => {
+    const mid = va ? (r[1] + r[3]) / 2 : (r[0] + r[2]) / 2;
+    for (const sgn of [-1, 1]) for (let k = 4; k <= 3.5 * pitch; k += 4) {
+      const x = va ? (sgn < 0 ? r[0] - k : r[2] + k) : mid, y = va ? mid : (sgn < 0 ? r[1] - k : r[3] + k);
+      if (isOut(x, y)) return sgn;
+    }
+    return 0;
+  };
+  for (const a of m.codes) {
+    if (!validCode(a.c) || !(num(a.c) % 2)) continue;
+    const p = pre(a.c), n = num(a.c), next = p + (n + 2), even = p + (n + 1), ra = rects[a.c], rb = rects[next];
+    if (!ra || !rb || codeOf(even) || ownShelf(even)) continue;
+    const va = ra[3] - ra[1] > ra[2] - ra[0]; if (va !== rb[3] - rb[1] > rb[2] - rb[0]) continue;
+    const L = va ? 1 : 0, C = va ? 0 : 1, len = r => r[L + 2] - r[L];   // along the shelves, and across them
+    if (len(ra) < ASK_LEN * pitch || len(rb) < ASK_LEN * pitch) continue;                   // two real runs of shelving
+    const first = ra[L + 2] <= rb[L] ? ra : rb, second = first === ra ? rb : ra, g0 = Math.ceil(first[L + 2]) + 2, g1 = Math.floor(second[L]) - 2;
+    if (g1 - g0 < ASK_LEN * pitch) continue;                                                   // end to end, with room between
+    if (Math.max(ra[C], rb[C]) - Math.min(ra[C + 2], rb[C + 2]) > 2 * pitch) continue;          // and lined up
+    const sa = wallSide(ra, va); if (!sa || wallSide(rb, va) !== sa) continue;               // both against the outer wall
+    // between them, from the outer wall to just past the shelves' fronts: the biggest piece of unlabeled shelf
+    const front = sa < 0 ? Math.max(ra[C + 2], rb[C + 2]) + 0.3 * pitch : Math.min(ra[C], rb[C]) - 0.3 * pitch;
+    const back = sa < 0 ? Math.min(ra[C], rb[C]) - 3.5 * pitch : Math.max(ra[C + 2], rb[C + 2]) + 3.5 * pitch;
+    const c0 = Math.max(0, Math.floor(Math.min(front, back))), c1 = Math.min((va ? W : H) - 1, Math.ceil(Math.max(front, back)));
+    const cw = c1 - c0 + 1, lh = g1 - g0 + 1, mk = new Uint8Array(cw * lh);
+    for (let t = 0; t < lh; t++) {
+      let run = 0;
+      for (let u = 0; u <= cw; u++) {                     // only pieces at least minRun thick, not the thin line of a wall
+        const x = va ? c0 + u : g0 + t, y = va ? g0 + t : c0 + u, on = u < cw && shelfPx(x, y) && free(x, y);
+        if (on) { run++; continue; }
+        if (run >= minRun) for (let k = u - run; k < u; k++) mk[t * cw + k] = 1;
+        run = 0;
+      }
+    }
+    const lab = new Int32Array(cw * lh); let best = null, idn = 0;
+    for (let i0 = 0; i0 < mk.length; i0++) {
+      if (!mk[i0] || lab[i0]) continue;
+      idn++; const st = [i0]; lab[i0] = idn; let cnt = 0, u0 = cw, u1 = 0, t0 = lh, t1 = 0;
+      while (st.length) {
+        const i = st.pop(), u = i % cw, t = (i - u) / cw; cnt++;
+        if (u < u0) u0 = u; if (u > u1) u1 = u; if (t < t0) t0 = t; if (t > t1) t1 = t;
+        for (const j of [u > 0 ? i - 1 : -1, u < cw - 1 ? i + 1 : -1, t > 0 ? i - cw : -1, t < lh - 1 ? i + cw : -1]) if (j >= 0 && mk[j] && !lab[j]) { lab[j] = idn; st.push(j); }
+      }
+      if (!best || cnt > best.cnt) best = { cnt, u0, u1, t0, t1 };
+    }
+    if (!best || best.t1 - best.t0 < Math.max(ASK_LEN * pitch, 0.3 * lh) || best.cnt < 1.5 * pitch * minRun) continue;   // a real stretch of the gap
+    const r = (va ? [c0 + best.u0, g0 + best.t0, c0 + best.u1 + 1, g0 + best.t1 + 1] : [g0 + best.t0, c0 + best.u0, g0 + best.t1 + 1, c0 + best.u1 + 1]).map(Math.round);
+    const end = va ? { x: (r[0] + r[2]) / 2, y: first === ra ? r[1] + 4 : r[3] - 4 } : { x: first === ra ? r[0] + 4 : r[2] - 4, y: (r[1] + r[3]) / 2 };   // the end next to the odd shelf below it in number
+    out.push({ r, o: va ? 'v' : 'h', key: r.join(','), sug: even, between: [a.c, next], end });
+  }
+  return out;
 }
 function unlList() {
   const m = state.marks;
@@ -3698,7 +3786,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.7.2';
+const APP_VERSION = '1.7.3';
 loadSettings();
 state.order = blankOrder();
 {
@@ -3715,5 +3803,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
