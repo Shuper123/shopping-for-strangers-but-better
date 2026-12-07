@@ -2766,6 +2766,20 @@ function markStop(st, on) {
   if (on && o.result && o.result.stops.every(stopDone)) logEvent('finished');
   renderPanel(); draw();
 }
+function markItem(st, p, on) {
+  const o = state.order, r = o.result;
+  if (on) o.done[p.it.id] = Date.now(); else delete o.done[p.it.id];
+  logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: [p.it.id] });
+  if (on && r && r.stops.every(stopDone)) logEvent('finished');
+  renderPanel(); draw();
+}
+// Done with the order: back to the store's home, with this one kept as the last order
+function finishOrder() {
+  const o = state.order;
+  if (o.result && o.result.stops.every(stopDone)) logEvent('finished');
+  Object.assign(o, { result: null, home: true, open: null });
+  saveOrder(); renderAll();
+}
 function notHere(st) {
   const groups = {};
   for (const p of st.items) (groups[p.code + '|' + p.it.sec] = groups[p.code + '|' + p.it.sec] || []).push(p.it);
@@ -2785,32 +2799,36 @@ const svgIcon = d => { const ns = 'http://www.w3.org/2000/svg', svg = document.c
   path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '2'); path.setAttribute('stroke-linejoin', 'round');
   svg.append(path); return svg; };
 function renderNextbar() {
-  const nb = $('#nextbar'); nb.replaceChildren();
+  const bar = $('#nextbar'); bar.replaceChildren();
+  const nb = { append: (...xs) => bar.append(...xs.filter(Boolean)) };      // leave out parts that don't apply
   const r = state.tab === 'shop' && state.map && state.order.result; if (!r) return;
   const k = r.stops.findIndex(x => !stopDone(x)), n = r.stops.length, doneN = r.stops.filter(stopDone).length;
-  const o = state.order, lastDone = () => {        // the stop checked off most recently
+  const o = state.order, lastDone = () => {        // the item checked off most recently
     let best = null, bt = 0;
-    for (const st of r.stops) for (const p of st.items) { const t = o.done[p.it.id]; if (t > bt) { bt = t; best = st; } }
+    for (const st of r.stops) for (const p of st.items) { const t = o.done[p.it.id]; if (t > bt) { bt = t; best = { st, p }; } }
     return best;
   };
-  const undo = doneN ? el('button', { cls: 'iconbtn undo', 'aria-label': 'Undo the last check', title: 'Undo the last check', on: { click: () => { const st = lastDone(); if (st) markStop(st, false); } } },
+  const anyDone = r.stops.some(st => st.items.some(p => o.done[p.it.id]));
+  const undo = anyDone ? el('button', { cls: 'iconbtn undo', 'aria-label': 'Undo the last check', title: 'Undo the last check', on: { click: () => { const b = lastDone(); if (b) markItem(b.st, b.p, false); } } },
     el('span', { 'aria-hidden': 'true', text: '↶' })) : null;
   const prog = el('span', { cls: 'prog', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * doneN / n)}%` }));
-  if (k < 0) { nb.append(prog, el('span', { cls: 'where' }, el('b', { text: 'All done' })), el('span', { cls: 'items1', text: `Head to ${r.endName}.` }), undo); return; }
-  const st = r.stops[k], after = r.stops.slice(k + 1).find(x => !stopDone(x));
+  if (k < 0) { nb.append(prog, el('span', { cls: 'where' }, el('b', { text: 'All done' })), el('span', { cls: 'items1', text: `Head to ${r.endName}.` }), undo,
+    el('button', { cls: 'btn go gotit', text: 'Done', on: { click: finishOrder } })); return; }
+  // one item at a time, the way Spark asks for them: the next one not yet checked off at this stop
+  const st = r.stops[k], todo = st.items.filter(p => !o.done[p.it.id]), cur = todo[0], also = todo[1], after = r.stops.slice(k + 1).find(x => !stopDone(x));
   const item = p => el('span', { cls: 'it1' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null,
     p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
     el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null);
-  const sec = st.items.every(p => p.it.sec === st.items[0].it.sec) ? st.items[0].it.sec : null;
+  const sec = cur.it.sec;
   nb.append(prog,
     el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
-    el('span', { cls: 'where' }, el('b', { text: st.items[0].code }), sec != null ? el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` }) : null),
-    el('span', { cls: 'items1' }, item(st.items[0]), st.items.length > 1 ? el('span', { cls: 'more', text: `+${st.items.length - 1} more` }) : null),
-    after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
+    el('span', { cls: 'where' }, el('b', { text: cur.code }), el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` })),
+    el('span', { cls: 'items1' }, item(cur)),
+    also ? el('span', { cls: 'after', text: `Then also here: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
     undo,
     el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } },
       svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z')),
-    el('button', { cls: 'btn go gotit', text: st.items.length > 1 ? `Got all ${st.items.length}` : 'Got it', on: { click: () => markStop(st, true) } }));
+    el('button', { cls: 'btn go gotit', text: 'Got it', on: { click: () => markItem(st, cur, true) } }));
 }
 // One note per kind of problem on a stop, with its sections listed together ("sections 22, 29 and 19 don't fit ...")
 function stopNotes(st) {
@@ -2869,7 +2887,7 @@ function panelShop() {
       saved != null ? el('p', { text: saved > 0 ? `About ${saved}% less walking than going down Spark's list in order.` : "Spark's order is already about as short as it gets." }) : null,
       extra > 0 ? el('p', { cls: 'note', text: `Your route options add about ${extra}% to the walk.` }) : null,
       r.unreachable ? el('p', { cls: 'note bad', text: `${r.unreachable} stop${r.unreachable === 1 ? '' : 's'} couldn't be reached on the map's floor.` }) : null,
-      !left ? el('p', { text: `All done. Head to ${r.endName}.` }) : null,
+      !left ? el('div', { cls: 'row' }, el('p', { text: `All done. Head to ${r.endName}.` }), el('button', { cls: 'btn go', text: 'Done', on: { click: finishOrder } })) : null,
       el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Whole route', on: { click: () => fit() } }),
         el('button', { cls: 'btn alt small', text: 'New order', on: { click: () => askDialog('Start a new order?', 'This order and its check marks are kept under Past orders.', 'New order', () => { freshOrder(); renderAll(); }, 'Cancel', 'btn') } })),
       left ? el('p', { cls: 'note', text: 'Did the customer add items, or are you somewhere else? Your check marks stay either way.' }) : null,
@@ -4320,7 +4338,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.12.0';
+const APP_VERSION = '1.12.1';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4337,5 +4355,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
