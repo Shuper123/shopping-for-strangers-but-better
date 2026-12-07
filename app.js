@@ -1793,6 +1793,8 @@ async function readOrder(files, { merge = false } = {}) {
     o.timing = T;
     o.lines = lines.map(l => Math.round(l.y) + ' ' + l.t + (l.alt ? ' || ' + l.alt.join(' || ') : ''));       // what the reader saw, for checking
     const items = mergeShots(parseOrder(lines, badges)), secs = Math.round((performance.now() - T.t0) / 1000);
+    try { itemPhotos(items, shots); } catch (e) { /* photos are a convenience */ }
+    for (const it of items) delete it.ph;
     if (merge) {
       o.reading = null; o.result = prev;
       if (!items.length) { o.note = "No items found in those screenshots. Check that they show the item list with each item's aisle and section."; }
@@ -1946,6 +1948,41 @@ function voteAisle(reads) {
   return { code, sec, check: check.join('; '), note };
 }
 // Spark marks each item of a batch with a coloured letter in a circle, left of the price: yellow A, light blue B, pink C
+// Each item's product photo, cut from the screenshot: the picture left of its aisle line, as a small square JPEG.
+// Within a band around the aisle line, the rows with anything drawn in them that run through the line's height are the
+// photo (the white card around it is skipped), then its columns; the coloured order badge on its corner comes along.
+function itemPhotos(items, shots) {
+  for (const it of items) {
+    const ph = it.ph, S = ph && shots[ph.s]; if (!S) continue;
+    const W = S.W, H = S.H, g = ph.gap || 30;
+    const x0 = Math.round(W * 0.01), x1 = Math.round(Math.min(ph.x - W * 0.015, W * 0.4)), y0 = Math.max(0, Math.round(ph.ly - 4.5 * g)), y1 = Math.min(H, Math.round(ph.ly + 3.5 * g));
+    const w = x1 - x0, h = y1 - y0; if (w < 20 || h < 20) continue;
+    const c = canvasOf(w, h), cx = c.getContext('2d', { willReadFrequently: true });
+    cx.drawImage(S.img, x0, y0, w, h, 0, 0, w, h);
+    const d = cx.getImageData(0, 0, w, h).data, ink = (x, y) => { const p = (y * w + x) * 4, r = d[p], gg = d[p + 1], b = d[p + 2]; return (r + gg + b) / 3 < 236 || Math.max(r, gg, b) - Math.min(r, gg, b) > 28; };
+    const rows = new Uint16Array(h);
+    for (let y = 0; y < h; y++) { let n = 0; for (let x = 0; x < w; x += 2) if (ink(x, y)) n++; rows[y] = n; }
+    // the run of drawn rows nearest the aisle line, bridging gaps of a few blank rows (white parts of a photo)
+    // a row drawn nearly all the way across is the line between two items' cards: the photo stops there
+    const mid = Math.round(ph.ly - y0), line = y => rows[y] >= 0.8 * (w / 2), on = y => rows[y] >= 2 && !line(y);
+    let a = -1;
+    for (let r = 0; r < h && a < 0; r++) for (const y of [mid - r, mid + r]) if (y >= 0 && y < h && on(y)) { a = y; break; }
+    if (a < 0) continue;
+    let top = a, bot = a, gap = 0;
+    for (let y = a - 1; y >= 0; y--) { if (line(y)) break; if (on(y)) { top = y; gap = 0; } else if (++gap > g * 0.6) break; }
+    gap = 0;
+    for (let y = a + 1; y < h; y++) { if (line(y)) break; if (on(y)) { bot = y; gap = 0; } else if (++gap > g * 0.6) break; }
+    let left = w, right = -1;
+    for (let y = top; y <= bot; y++) for (let x = 0; x < w; x++) if (ink(x, y)) { if (x < left) left = x; if (x > right) right = x; }
+    const bw = right - left + 1, bh = bot - top + 1;
+    if (right < 0 || bw < g || bh < g || bw > w * 1.01 || bh > 7 * g) continue;
+    const side = Math.max(bw, bh), sx = x0 + left + bw / 2 - side / 2, sy = y0 + top + bh / 2 - side / 2, out = 96;
+    const o = canvasOf(out, out), og = o.getContext('2d');
+    og.fillStyle = '#fff'; og.fillRect(0, 0, out, out);
+    og.drawImage(S.img, sx, sy, side, side, 0, 0, out, out);
+    it.img = o.toDataURL('image/jpeg', 0.72);
+  }
+}
 function findBadges(img) {
   const W = img.naturalWidth, H = img.naturalHeight, bw = Math.max(16, Math.round(W * 0.16)), out = [];
   const dmin = W * 0.03, dmax = W * 0.09, band = 3000, pad = Math.ceil(dmax * 1.5);
@@ -2007,7 +2044,7 @@ function parseOrder(lines, badges = []) {
       const alt = l.recovered ? [] : (l.alt || []).map(x => x.match(AISLE_RE));
       const v = voteAisle([alt[0], l.aisleM, alt[1]].filter(Boolean));
       const cold = since.some(x => /perish/i.test(x.t));
-      items.push({ id: id(), name: nameOf(since, l.y) || 'Item', code: v.code, sec: v.sec, im: l.grp, y: l.y, ...(cold ? { cold: true } : {}), ...(v.note ? { read: v.note } : {}), ...(v.check ? { check: v.check } : {}) });
+      items.push({ id: id(), name: nameOf(since, l.y) || 'Item', code: v.code, sec: v.sec, im: l.grp, y: l.y, ...(l.box && l.im != null ? { ph: { s: l.im, ly: l.ly, x: l.box[0], gap: lineGap } } : {}), ...(cold ? { cold: true } : {}), ...(v.note ? { read: v.note } : {}), ...(v.check ? { check: v.check } : {}) });
       since = []; open = true; continue;
     }
     if (l.price) {
@@ -2759,17 +2796,17 @@ function renderNextbar() {
   const undo = doneN ? el('button', { cls: 'iconbtn undo', 'aria-label': 'Undo the last check', title: 'Undo the last check', on: { click: () => { const st = lastDone(); if (st) markStop(st, false); } } },
     el('span', { 'aria-hidden': 'true', text: '↶' })) : null;
   const prog = el('span', { cls: 'prog', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * doneN / n)}%` }));
-  if (k < 0) { nb.append(prog, el('span', { cls: 'what' }, el('b', { text: 'All done' }), el('span', { cls: 'items1', text: `Head to ${r.endName}.` })), undo); return; }
+  if (k < 0) { nb.append(prog, el('span', { cls: 'where' }, el('b', { text: 'All done' })), el('span', { cls: 'items1', text: `Head to ${r.endName}.` }), undo); return; }
   const st = r.stops[k], after = r.stops.slice(k + 1).find(x => !stopDone(x));
-  const item = p => el('span', { cls: 'it1' }, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
+  const item = p => el('span', { cls: 'it1' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null,
+    p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
     el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null);
   const sec = st.items.every(p => p.it.sec === st.items[0].it.sec) ? st.items[0].it.sec : null;
   nb.append(prog,
     el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
-    el('span', { cls: 'what' },
-      el('span', { cls: 'where' }, el('b', { text: st.items[0].code }), sec != null ? el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` }) : null),
-      el('span', { cls: 'items1' }, item(st.items[0]), st.items.length > 1 ? el('span', { cls: 'more', text: `+${st.items.length - 1} more` }) : null),
-      after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null),
+    el('span', { cls: 'where' }, el('b', { text: st.items[0].code }), sec != null ? el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` }) : null),
+    el('span', { cls: 'items1' }, item(st.items[0]), st.items.length > 1 ? el('span', { cls: 'more', text: `+${st.items.length - 1} more` }) : null),
+    after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
     undo,
     el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } },
       svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z')),
@@ -2848,7 +2885,7 @@ function panelShop() {
         el('button', { cls: 'stopmain', 'aria-pressed': String(done), 'aria-label': `Stop ${k + 1}, ${stopWhere(st)}. ${done ? 'Checked off. Tap to undo.' : 'Tap to check off.'}`, on: { click: () => markStop(st, !done) } },
           el('span', { cls: 'num', text: String(k + 1) }),
           el('span', { cls: 'grow' }, el('b', { text: stopWhere(st) }),
-            ...st.items.map(p => el('span', { cls: 'item' }, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
+            ...st.items.map(p => el('span', { cls: 'item' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
               p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null)),
             pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Done last' }) : null,
@@ -4283,7 +4320,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.11.0';
+const APP_VERSION = '1.12.0';
 loadSettings();
 state.order = blankOrder();
 {
