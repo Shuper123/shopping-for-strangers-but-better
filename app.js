@@ -101,7 +101,8 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, theme: 'auto' };
+const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto' };
+const buzz = p => { try { if (settings.buzz && navigator.vibrate) navigator.vibrate(p); } catch (e) { /* no vibration here */ } };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
 function applyTheme() { if (settings.theme === 'light' || settings.theme === 'dark') document.documentElement.dataset.theme = settings.theme; else document.documentElement.removeAttribute('data-theme'); }
@@ -2763,14 +2764,15 @@ function markStop(st, on) {
   const o = state.order, t = Date.now();
   for (const p of st.items) { if (on) o.done[p.it.id] = t; else delete o.done[p.it.id]; }
   logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: st.items.map(p => p.it.id) });
-  if (on && o.result && o.result.stops.every(stopDone)) logEvent('finished');
+  if (on && o.result && o.result.stops.every(stopDone)) { logEvent('finished'); setTimeout(celebrate, 250); }
   renderPanel(); draw();
 }
 function markItem(st, p, on) {
   const o = state.order, r = o.result;
   if (on) o.done[p.it.id] = Date.now(); else delete o.done[p.it.id];
   logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: [p.it.id] });
-  if (on && r && r.stops.every(stopDone)) logEvent('finished');
+  if (on) buzz(15);
+  if (on && r && r.stops.every(stopDone)) { logEvent('finished'); setTimeout(celebrate, 250); }
   renderPanel(); draw();
 }
 // Done with the order: back to the store's home, with this one kept as the last order
@@ -2779,6 +2781,34 @@ function finishOrder() {
   if (o.result && o.result.stops.every(stopDone)) logEvent('finished');
   Object.assign(o, { result: null, home: true, open: null });
   saveOrder(); renderAll();
+}
+// The last item checked off: a card with how the order went, and a little confetti (none when the phone asks for less motion)
+function celebrate() {
+  const o = state.order, r = o.result, L = o.log;
+  if (!r || !r.stops.every(stopDone)) return;
+  const key = L ? L.id : 'order'; if (o.partied === key) return; o.partied = key;
+  buzz([40, 70, 40]);
+  const f = L ? logFacts(L) : null, t0 = f ? (f.firstRoute ? f.firstRoute.t : f.first) : 0, took = t0 ? Date.now() - t0 : 0;
+  const saved = isFinite(r.app) && r.app > 0 && isFinite(r.total) ? Math.round(100 * (1 - r.total / r.app)) : null, n = o.items.length;
+  const tile = (big, small, cls) => el('div', cls ? { cls } : {}, el('b', { text: big }), el('span', { text: small }));
+  const tiles = [tile(String(n), n === 1 ? 'item' : 'items'), took > 30000 ? tile(mins(took), 'shopping') : null, saved != null && saved > 0 ? tile(`${saved}%`, 'less walking', 'good') : null].filter(Boolean);
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
+  const close = () => dlg.classList.remove('on');
+  const ns = 'http://www.w3.org/2000/svg', badge = document.createElementNS(ns, 'svg'), tick = document.createElementNS(ns, 'path');
+  badge.setAttribute('viewBox', '0 0 24 24'); badge.setAttribute('aria-hidden', 'true'); tick.setAttribute('d', 'M5 12.5l4.5 4.5L19 7.5');
+  for (const [k, v] of [['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '2.6'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) tick.setAttribute(k, v);
+  badge.append(tick);
+  body.replaceChildren(el('div', { cls: 'party' }, el('span', { cls: 'badge' }, badge), el('h2', { text: 'Order done' }),
+    el('p', { text: `Every item is checked off. Head to ${r.endName}.` }),
+    el('div', { cls: 'sumtiles', style: `grid-template-columns:repeat(${tiles.length},minmax(0,1fr))` }, ...tiles),
+    el('button', { cls: 'btn go big', text: 'Finish the order', on: { click: () => { close(); finishOrder(); } } }),
+    el('button', { cls: 'btn alt', text: 'Not yet', on: { click: close } })));
+  dlg.classList.add('on');
+  const b = body.querySelector('.btn.go'); if (b) b.focus();
+  if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const colors = ['#e8451e', '#ffc83d', '#8fd3ff', '#2fd08a', '#f2899f', '#b9f0a0'], box = el('div', { cls: 'confetti', 'aria-hidden': 'true' });
+  for (let i = 0; i < 60; i++) box.append(el('i', { style: `--x:${Math.random() * 100}%;--c:${colors[i % colors.length]};--d:${(1.8 + Math.random() * 1.4).toFixed(2)}s;--w:${(Math.random() * 0.35).toFixed(2)}s;--dx:${Math.round((Math.random() - 0.5) * 160)}px;--r:${Math.round((Math.random() - 0.5) * 1080)}deg` }));
+  document.body.append(box); setTimeout(() => box.remove(), 3600);
 }
 function notHere(st) {
   const groups = {};
@@ -2798,6 +2828,7 @@ const svgIcon = d => { const ns = 'http://www.w3.org/2000/svg', svg = document.c
   svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true'); path.setAttribute('d', d);
   path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '2'); path.setAttribute('stroke-linejoin', 'round');
   svg.append(path); return svg; };
+let barKey = '';
 function renderNextbar() {
   const bar = $('#nextbar'); bar.replaceChildren();
   const nb = { append: (...xs) => bar.append(...xs.filter(Boolean)) };      // leave out parts that don't apply
@@ -2828,7 +2859,9 @@ function renderNextbar() {
     undo,
     el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } },
       svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z')),
-    el('button', { cls: 'btn go gotit', text: 'Got it', on: { click: () => markItem(st, cur, true) } }));
+    el('button', { cls: 'btn go gotit', 'aria-label': 'Got it', on: { click: () => markItem(st, cur, true) } }, svgIcon('M5 12.5l4.5 4.5L19 7.5'), 'Got it'));
+  const key = `${k}|${cur.it.id}`;
+  if (key !== barKey) { const first = !barKey; barKey = key; if (!first) { bar.classList.remove('fresh'); void bar.offsetWidth; bar.classList.add('fresh'); setTimeout(() => bar.classList.remove('fresh'), 450); } }
 }
 // One note per kind of problem on a stop, with its sections listed together ("sections 22, 29 and 19 don't fit ...")
 function stopNotes(st) {
@@ -2878,13 +2911,17 @@ function panelShop() {
     const left = r.stops.filter(x => !stopDone(x)).length, next = r.stops.findIndex(x => !stopDone(x));
     const saved = isFinite(r.app) && r.app > 0 && isFinite(r.total) ? Math.round(100 * (1 - r.total / r.app)) : null;
     const extra = isFinite(r.free) && r.free > 0 && r.total > r.free ? Math.round(100 * (r.total / r.free - 1)) : 0;
+    const st0 = storeStats[state.store.id], itemsLeft = o.items.filter(it => !o.done[it.id]).length;
+    if (!st0) orderStats(state.store.id).then(() => { if (storeStats[state.store.id] && storeStats[state.store.id].per && state.tab === 'shop') renderPanel(); }).catch(() => {});
+    const minLeft = st0 && st0.per && itemsLeft ? Math.max(1, Math.round(itemsLeft * st0.per / 60)) : null;
+    const tile = (big, small, cls) => el('div', cls ? { cls } : {}, el('b', { text: big }), el('span', { text: small }));
+    const tiles = [tile(String(left), left === r.stops.length ? (left === 1 ? 'stop' : 'stops') : `of ${r.stops.length} stops left`),
+      saved != null && saved > 0 ? tile(`${saved}%`, "less walking than Spark's list", 'good') : null,
+      minLeft != null ? tile(`${minLeft} min`, `left at your pace (${Math.round(st0.per)} s an item)`) : tile(String(itemsLeft), itemsLeft === 1 ? 'item left' : 'items left')].filter(Boolean);
     out.push(el('div', { cls: 'card' },
-      el('div', { cls: 'summary' }, el('b', { text: String(left) }), el('span', { text: left === r.stops.length ? `stops, from ${r.startName} to ${r.endName}` : `of ${r.stops.length} stops left, ending at ${r.endName}` })),
+      el('div', { cls: 'sumtiles', style: `grid-template-columns:repeat(${tiles.length},minmax(0,1fr))` }, ...tiles),
       el('div', { cls: 'progline', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * (r.stops.length - left) / Math.max(1, r.stops.length))}%` })),
-      (() => { const st = storeStats[state.store.id], itemsLeft = o.items.filter(it => !o.done[it.id]).length;
-        if (!st) { orderStats(state.store.id).then(() => { if (storeStats[state.store.id] && storeStats[state.store.id].per && state.tab === 'shop') renderPanel(); }).catch(() => {}); return null; }
-        return st.per && itemsLeft ? el('p', { cls: 'note', text: `About ${Math.max(1, Math.round(itemsLeft * st.per / 60))} min left at your usual pace here (${Math.round(st.per)} s an item).` }) : null; })(),
-      saved != null ? el('p', { text: saved > 0 ? `About ${saved}% less walking than going down Spark's list in order.` : "Spark's order is already about as short as it gets." }) : null,
+      el('p', { cls: 'note', text: `From ${r.startName} to ${r.endName}.${saved != null && saved <= 0 ? " Spark's list was already about as short as it gets." : ''}` }),
       extra > 0 ? el('p', { cls: 'note', text: `Your route options add about ${extra}% to the walk.` }) : null,
       r.unreachable ? el('p', { cls: 'note bad', text: `${r.unreachable} stop${r.unreachable === 1 ? '' : 's'} couldn't be reached on the map's floor.` }) : null,
       !left ? el('div', { cls: 'row' }, el('p', { text: `All done. Head to ${r.endName}.` }), el('button', { cls: 'btn go', text: 'Done', on: { click: finishOrder } })) : null,
@@ -2901,7 +2938,7 @@ function panelShop() {
       const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } logEvent('pin', { what: `${v === 'first' ? 'Do first' : v === 'last' ? 'Do last' : 'Unpinned'}: ${stopWhere(st)}` }); reroute(); };
       list.append(el('li', { cls: (done ? 'done' : '') + (k === next ? ' next' : ''), 'data-stop': String(k) },
         el('button', { cls: 'stopmain', 'aria-pressed': String(done), 'aria-label': `Stop ${k + 1}, ${stopWhere(st)}. ${done ? 'Checked off. Tap to undo.' : 'Tap to check off.'}`, on: { click: () => markStop(st, !done) } },
-          el('span', { cls: 'num', text: String(k + 1) }),
+          el('span', { cls: 'num', text: done ? '✓' : String(k + 1) }),
           el('span', { cls: 'grow' }, el('b', { text: stopWhere(st) }),
             ...st.items.map(p => el('span', { cls: 'item' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
@@ -2950,7 +2987,7 @@ function panelShop() {
       el('label', { cls: 'mini' }, 'Section', el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, value: it.sec, 'aria-label': 'Section', on: { change: e => { upd('sec', Math.max(1, +e.target.value || 1)); if (it.check) { delete it.check; saveOrder(); renderPanel(); } } } })),
       el('button', { cls: 'chip', 'aria-label': `Order letter: ${it.letter || 'none'}. Tap to change.`, on: { click: () => { upd('letter', nextLetter(it.letter)); if (!it.letter) delete it.letter; renderPanel(); } } }, it.letter ? el('span', { cls: 'letter ' + it.letter, text: it.letter }) : el('span', { text: 'Letter' })),
       el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
-      el('button', { cls: 'btn alt small', text: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
+      el('button', { cls: 'rm', text: '×', title: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
       it.added ? el('span', { cls: 'tag new', text: `Added ${clock(it.added)}` }) : null,
       onMap ? null : el('span', { cls: 'note bad', text: !code ? 'Needs an aisle.' : !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. Fix the aisle if it was misread.` }),
       onMap && it.read ? el('span', { cls: 'note', text: `Printed ${it.read.replace('read as ', '')}; taken as ${code}.` }) : null,
@@ -2979,7 +3016,8 @@ function panelShop() {
     el('p', { cls: 'note', text: 'Routes end at a door. Checkout is on the way out, so it counts in the walk.' }));
   out.push(opts);
   if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
-  if (!r) out.push(el('button', { cls: 'btn go big wide', text: 'Find the route', on: { click: () => findRoute() } }));
+  if (!r) out.push(el('div', { cls: 'ctabar' }, el('span', { cls: 'note', text: `${o.items.length} item${o.items.length === 1 ? '' : 's'}${unsure ? `, ${unsure} to check first` : ', all on the map'}` }),
+    el('button', { cls: 'btn go big wide', text: 'Find the route', on: { click: () => findRoute() } })));
   out.push(pastOrdersBox(state.store.id));
   return out;
 }
@@ -3039,7 +3077,7 @@ function shopHome(head, pick, sampleOrder) {
   getPairs().catch(() => { /* it loads again when screenshots are chosen */ });
   const newPick = el('label', { cls: 'btn go big file' }, 'Add Shopping Preview screenshots',
     el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Choose screenshots', on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (!fs.length) return; freshOrder(); readOrder(fs); } } }));
-  return [head,
+  return [head, state.store.sample ? null : whatsNew(),
     el('div', { cls: 'card neworder' }, el('h3', { text: 'New order' }),
       el('p', { text: "Screenshot the order's Shopping Preview in Spark, one long scrolling shot or a few that overlap, and add them here." }),
       newPick,
@@ -4117,25 +4155,46 @@ function storeCard(s, actions) {
       el('b', { text: s.name }), el('span', { cls: 'meta', text: `${s.sample ? 'Sample, made-up store' : 'Map made ' + fmtDate(s.built)} · ${s.codes} aisles` })),
     actions ? el('div', { cls: 'row' }, ...actions) : null);
 }
+// What 2.0 changed, shown once to drivers who used an earlier version (they have a map of their own)
+function seenVersion() { try { return localStorage.getItem('sfs-seen') || ''; } catch (e) { return APP_VERSION; } }
+function markSeen() { try { localStorage.setItem('sfs-seen', APP_VERSION); } catch (e) { /* no matter */ } }
+function whatsNew() {
+  if (seenVersion().split('.')[0] === APP_VERSION.split('.')[0]) return null;
+  const card = el('div', { cls: 'card whatsnew' }, el('h3', { text: `New in version ${APP_VERSION}` }),
+    el('ul', {}, el('li', { text: 'A cleaner look, with the route summed up at a glance: stops, walking saved and time left.' }),
+      el('li', { text: 'Find the route stays on screen while you check the items.' }),
+      el('li', { text: 'A finish card with how the order went, and a buzz on each check (you can turn that off in Settings).' }),
+      el('li', { text: 'Your maps, orders and settings carried over as they were.' })),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Got it', on: { click: () => { markSeen(); card.remove(); } } })));
+  return card;
+}
 function pageShop() {
-  const out = [el('div', { cls: 'card hero' }, el('h1', { text: 'Start a shop' }),
-    el('p', { text: "Pick the store you're shopping at, add screenshots of the order, and follow the shortest walk through the aisles." }))];
+  const out = [];
   if (storageNote) out.push(el('div', { cls: 'card warn' }, el('p', { text: storageNote })));
   out.push(offlineNote());
-  if (storeList === null) { out.push(el('p', { text: 'Loading your maps' })); return out; }
+  if (storeList === null) { out.unshift(el('div', { cls: 'card hero' }, el('h1', { text: 'Start a shop' }))); out.push(el('p', { text: 'Loading your maps' })); return out; }
   const real = storeList.filter(s => !s.sample);
-  if (storeList.length) {
-    out.push(el('h2', { text: 'Which store?' }), el('div', { cls: 'stores' }, ...storeList.map(s => storeCard(s))));
-    out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Make a map for another store', on: { click: newMap } }), importBtn('Open a map file')));
+  if (!real.length) {                        // a first visit, or only the sample so far: what the app does, in three steps
+    markSeen();
+    out.unshift(el('div', { cls: 'card hero' }, el('h1', { text: 'Shop the order, walk less' }),
+      el('p', { text: 'Turns a Spark order into the shortest walk through your store. Free, works with no signal, and nothing leaves your phone.' })));
+    const sample = storeList.find(s => s.sample);
+    out.push(el('div', { cls: 'card welcome' }, el('h2', { text: 'How it works' }),
+      el('ol', {}, el('li', {}, el('span', {}, el('b', { text: 'Map your store once' }), 'Screenshots of the store map in the Walmart app, then a few taps. About 10 minutes, or open a map file another driver shared.')),
+        el('li', {}, el('span', {}, el('b', { text: 'Screenshot the order' }), "Spark's Shopping Preview, one long scrolling shot or a few that overlap.")),
+        el('li', {}, el('span', {}, el('b', { text: 'Follow the route' }), 'Aisle and section in big type, one item at a time. Tap Got it and go.'))),
+      el('div', { cls: 'row' }, sample ? el('button', { cls: 'btn go', text: 'Open the sample store', on: { click: () => openStore(sample.id, { tab: 'shop' }) } })
+          : el('button', { cls: 'btn go', text: 'Try the sample store', on: { click: () => openSample('shop') } }),
+        el('button', { cls: 'btn', text: 'Make a map', on: { click: newMap } })),
+      el('div', { cls: 'links' }, importBtn('Open a map file', {}, 'linkbtn'), el('button', { cls: 'linkbtn', text: 'Step-by-step help', on: { click: () => openHelp('start') } }))));
+    return out;
   }
-  if (!real.length) {
-    out.push(el('div', { cls: 'card' }, el('h2', { text: storeList.length ? 'Your own store' : 'No store maps yet' }),
-      el('p', { text: "You make a map of each store once: screenshots of the store map in the Walmart app, then a few taps to mark doors and shelves. About 10 minutes. If another driver already made one, open the map file they sent you." }),
-      el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'Make a map', on: { click: newMap } }), importBtn('Open a map file'),
-        storeList.some(s => s.sample) ? null : el('button', { cls: 'btn alt', text: 'Try the sample store', on: { click: () => openSample('shop') } })),
-      el('button', { cls: 'linkbtn', text: 'How it works', on: { click: () => openHelp('start') } })));
-  }
-  if (real.length) out.push(pastOrdersBox(null));
+  out.unshift(el('div', { cls: 'card hero' }, el('h1', { text: 'Start a shop' }),
+    el('p', { text: "Pick the store you're shopping at, add screenshots of the order, and follow the shortest walk through the aisles." })));
+  const news = whatsNew(); if (news) out.push(news);
+  out.push(el('h2', { text: 'Which store?' }), el('div', { cls: 'stores' }, ...storeList.map(s => storeCard(s))));
+  out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Make a map for another store', on: { click: newMap } }), importBtn('Open a map file')));
+  out.push(pastOrdersBox(null));
   return out;
 }
 function pageMaps() {
@@ -4299,7 +4358,8 @@ function openSettings() {
       sw('anyExit', 'Leave by any door', "Routes can end at a different door than they start, whichever makes the walk shortest. Handy if you park between doors. You can still change it for each order.", () => { if (state.map && !state.order.result) state.order.end = settings.anyExit ? 'any' : 'auto'; }),
       sw('learnSections', 'Learn section counts from orders', "When an order has a higher section number than an aisle is thought to have, that aisle's count goes up to match. It never goes down. End caps (sections 100 and up) are ignored, and a big jump waits for a second order to confirm it.", () => { if (state.order.result) reroute(); }),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
-      sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake)),
+      sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake),
+      sw('buzz', 'Buzz when you check an item off', 'A short vibration on phones that have one.')),
     el('section', {}, el('h3', { text: 'Look' }), theme),
     el('section', {}, el('h3', { text: 'Working with no signal' }),
       el('p', { cls: 'note', 'data-offline': 'text', text: offlineText() }),
@@ -4338,7 +4398,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '1.12.1';
+const APP_VERSION = '2.0.0';
 loadSettings();
 state.order = blankOrder();
 {
