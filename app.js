@@ -119,7 +119,7 @@ function offlineFiles() {
   let simd = true;                                  // the reader uses the faster engine file where the phone supports it
   try { simd = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])); } catch (e) { simd = false; }
   return ['vendor/tesseract.min.js', 'vendor/worker.min.js', `vendor/tesseract-core-${simd ? 'simd-' : ''}lstm.wasm.js`, 'vendor/eng-best-int.js', 'vendor/eng-fast.js',
-    'help/map-shots.svg', 'help/order-shots.svg', ...['codes', 'doors', 'sections', 'displays', 'shop'].map(c => `help/clip-${c}.mp4`),
+    'help/map-shots.svg', 'help/order-shots.svg', ...['codes', 'unlabeled', 'backs', 'doors', 'sections', 'displays', 'shop', 'nothere'].map(c => `help/clip-${c}.mp4`),
     'sample/sample-store.json', 'sample/sample-order.png'];
 }
 function offlineText() {
@@ -3238,8 +3238,8 @@ function panelCodes() {
       partly.length ? el('button', { cls: 'btn alt', text: `Check ${partly[0].c}`, on: { click: () => { const r = partly[0]; state.sel.code = r.c; centerOn(r.x, r.y, Math.max(state.view.s, 0.9)); renderPanel(); } } }) : null));
   if (sams && !sc) {
     const L = samsLabels(), aisles = Object.keys(L.by).length;
-    out.push(el('p', {}, el('b', { text: `${m.codes.length} section labels in ${aisles} aisles.` }), ' A section between two labels that were read is placed between them, so not every label needs reading. Red markers were read off the screenshots, blue ones you placed. Tap a marker to move, rename or delete it.'));
-  } else if (!m.review.length && !partly.length && !sc && !state.sel.unlOn) out.push(el('p', { text: 'Each red marker is an aisle label the app read off your screenshots, like A13. Blue markers are ones you placed yourself. Tap a marker to move, rename or delete it. Walmart only prints odd aisle numbers on its map (A1, A3, A5); the next step deals with the even ones.' }));
+    out.push(el('p', {}, el('b', { text: `${m.codes.length} section labels in ${aisles} aisles.` }), ' A section between two labels that were read is placed between them, so not every label needs reading. Each label read from the screenshots has a red dot on it; blue dots are ones you placed. Tap a dot to move, rename or delete it.'));
+  } else if (!m.review.length && !partly.length && !sc && !state.sel.unlOn) out.push(el('p', { text: 'Every aisle label the app read from your screenshots, like A13, now has a red dot on top of it. So you can see at a glance which aisles were found, and a shelf with no dot is one whose label was missed. Blue dots are labels you placed yourself. Tap a dot to move, rename or delete it. Walmart only prints odd aisle numbers on its map (A1, A3, A5); the next step deals with the even ones.' }));
   const unl = !m.review.length && !sc ? unlList() : [];
   if (unl.length || state.sel.unlOn) {
     const n = unl.length, i = state.sel.unl;
@@ -3254,7 +3254,7 @@ function panelCodes() {
         el('button', { cls: 'btn alt small', text: 'None are aisles', on: { click: () => dismiss(unl.map(c => c.key)) } }),
         el('button', { cls: 'btn alt small', text: 'Hide', on: { click: () => { state.sel.unlOn = false; renderPanel(); draw(); } } }))));
     else {
-      const c = unl[i], nameIn = el('input', { type: 'text', placeholder: 'Its code, like A29', 'aria-label': 'Aisle code for this shelf', autocapitalize: 'characters', size: 10, value: c.sug || '' });
+      const c = unl[i], nameIn = el('input', { type: 'text', placeholder: 'Its aisle, like A29', 'aria-label': 'Aisle label for this shelf', autocapitalize: 'characters', size: 10, value: c.sug || '' });
       const next = () => { state.sel.unl = i + 1 < n ? i + 1 : null; if (state.sel.unl != null) showRect(unl[state.sel.unl].r, 0.5); renderPanel(); draw(); };
       const add = () => {
         const v = nameIn.value.trim().toUpperCase();
@@ -3273,7 +3273,7 @@ function panelCodes() {
       nameIn.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
       if (state.sel.shownUnl !== c.key) { state.sel.shownUnl = c.key; requestAnimationFrame(() => showRect(c.r, 0.5)); }
       out.push(el('div', { cls: 'card tight current' },
-        el('p', {}, el('b', { text: `Shelf ${i + 1} of ${n} with no code.` }), c.sug ? ` Probably ${c.sug}: shelving along the wall between ${c.between[0]} and ${c.between[1]}. A wall has no back, so ${c.sug} would be its own shelf here, not the back of ${c.between[0]}. Check it, then tap Add.` : ' If it is an aisle, type its code.'),
+        el('p', {}, el('b', { text: `Shelf ${i + 1} of ${n} with no label.` }), c.sug ? ` Probably ${c.sug}: shelving along the wall between ${c.between[0]} and ${c.between[1]}. A wall has no back, so ${c.sug} would be its own shelf here, not the back of ${c.between[0]}. Check it, then tap Add.` : ' If it is an aisle, type its code.'),
         el('div', { cls: 'row' }, nameIn, el('button', { cls: 'btn small', text: 'Add', on: { click: add } })),
         el('div', { cls: 'links' },
           el('button', { cls: 'linkbtn', text: 'Not an aisle', on: { click: () => { const k = c.key; pushUndo(); m.notAisles = [...(m.notAisles || []), k]; afterChange(); const left = unlList(); state.sel.unl = left.length ? Math.min(i, left.length - 1) : null; if (state.sel.unl != null) showRect(left[state.sel.unl].r, 0.5); renderPanel(); draw(); } } }),
@@ -4344,9 +4344,13 @@ function pageHelp() {
       p("On the Maps tab, tap New map. Each step fits on one screen: the map on top, what to do under it, and an orange button at the bottom that moves you on. The numbers across the top jump to any step, and a step with nothing left to answer gets a green check."),
       step(1, 'Screenshots', ['Choose your map screenshots and tap Build the map. The app joins them into one picture and reads every aisle label it can. It takes a minute or two, so keep the screen on.', "If it warns that part of the store may be missing, tap Show me. If something really is missing, add a screenshot of it. If your screenshots do cover the whole store, tap Looks good and carry on."]),
       el('div', { id: 'help-labels' }),
-      step(2, 'Aisle labels', ["Each aisle label the app read shows as a red marker on the map. It's usually right, but small text can be misread. If it missed one, it asks you to place it: tap Place, then tap where that label is on the map.", "Then it boxes in red any long shelf that has no label, which catches aisles it never read, like the last one in a row. Tap one that's an aisle and type its number; one tap clears the boxes that are just counters or fixtures. The Markers button by the map hides them so you can read the labels underneath."], 'clip-codes', 'Placing a missed aisle label on the map'),
-      step(3, 'Even aisles', ['The app assumes each even aisle is the other side of the shelf before it: A14 is the back of A13. It only asks about the ones that might not be: when the shelf runs along an outside wall (so it has no back side) and the AC cooler stations. That shelf is outlined in gold.', "Answer On the back, Its own shelf (then drag a box over where it really is), or No A14 if the aisle doesn't exist. If some other even aisle turns out to be somewhere else, open Another even aisle is somewhere else, type it and draw it."]),
-      step(4, 'Doors', 'Tap each entrance you might walk in through. Routes start at a door and end at a door, so checkout is counted on the way out. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
+      step(2, 'Aisle labels', ["Every aisle label the app read from your screenshots gets a red dot placed right on top of it. That shows you where aisles were found, and makes the ones that weren't easy to spot: a shelf with no red dot is an aisle the app missed. Why it matters: an aisle with no dot isn't on the map, so its items can't be routed.", "If the app saw that a label should exist but couldn't read where it is (it found A5 and A9 but not A7), it asks you to place it: tap Place A7, then tap that label on the map. It gets a blue dot, for one you placed yourself."], 'clip-codes', 'Placing a missed aisle label: tap Place A7, then tap its spot on the map'),
+      el('div', { cls: 'step' }, el('div', {}, el('h3', {}, 'Shelves with no label'),
+        p("Once every label is placed, the app outlines in red any long shelf that still has no dot. Those are usually aisles it never read at all, like the last one in a row. Tap Show them on the map, then One by one, and type the aisle number for each one that is an aisle. Counters and fixtures that aren't aisles: tap None are aisles and they're cleared."),
+        p("The Dots button by the map hides the dots for a moment, so you can read the labels underneath them.")),
+        helpVideo('clip-unlabeled', 'Naming a shelf the app outlined in red because it had no label')),
+      step(3, 'Even aisles', ['The map only shows odd aisle numbers, so the app assumes each even aisle is the other side of the shelf before it: A14 is the back of A13. That is right for most aisles. It asks only about the ones where it might be wrong: a shelf along an outside wall (it has no back side) and the AC cooler stations. The odd shelf in question is outlined in gold.', "Answer On the back, Its own shelf, or No D2 if that aisle doesn't exist. For Its own shelf, drag a box over where the aisle really is, then tap which end is section 1. Why it matters: if the app guesses wrong, every item in that aisle sends you to the wrong side of the store.", "If some other even aisle turns out to be somewhere else, open Another even aisle is somewhere else at the bottom of the step, type it and draw it."], 'clip-backs', 'Checking even aisles: one is on the back, one is a shelf of its own drawn with a box'),
+      step(4, 'Doors', 'Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
       step(5, 'Displays', ["Some items aren't in an aisle. Spark lists them under display codes like GR1 or FT2: pallets and end displays that move around. Pick a code and paint roughly where those displays sit. If they stand in a row, paint the row as a strip; the next step asks which end is number 1, and each item goes to its own section along it.", 'This step is optional, but without it those items show under Not on the route.'], 'clip-displays', 'Painting a display zone'),
       el('div', { id: 'help-sections' }),
       step(6, 'Sections', ["The map shows where each shelf is but not which end its sections count from. The app outlines one shelf at a time; tap the end where section 1 is and it moves to the next. Tiny fixtures are skipped: their items just go to the middle.", "Not sure which end? Look up any item from that shelf in the Walmart app. Its section number and map pin show which end the low numbers are. In a hurry? Answer the rest sets every left-right shelf, or every up-down one, in one tap.", "How many sections a shelf has is estimated from its length, about 4 feet each, and raised when an order shows a higher section. If you've counted them in the store, enter the count under Sections in these aisles."], 'clip-sections', 'Answering which end of each shelf is section 1'),
@@ -4374,9 +4378,9 @@ function pageHelp() {
     sec('shop', 'Shopping the route',
       step('', 'From order to route', 'On the Shop tab, pick the store, choose your order screenshots and tap Find the route. The map draws the walk and the list shows the stops in order.', 'clip-shop', 'Reading an order and following the route'),
       el('ul', {},
-        li(b('Got it '), 'checks off the next stop. Tap any stop in the list to check it off out of order.'),
+        li(b('Got it '), 'checks off the item shown in the bar at the top, one at a time in route order, the way Spark asks for them. Tap any stop in the list to check it off out of order, and the undo arrow takes back the last one. When everything is checked off, Done takes you back to the store screen.'),
         li(b('Mark where A32 is '), "An even aisle is normally the back of the odd one before it (A32 behind A31). A wall has no back, so a wall like a meat department can be an even aisle of its own. If an even aisle's items were somewhere else entirely, tap More, then Mark where A32 is, and tap the end of its real shelf. Every order after that uses it."),
-        li(b('Not here? '), "If an item wasn't where the app put it, tap More, then Not here?, then tap where you found it. The app remembers that spot for this store and uses it next time."),
+        li(b('Not here? '), "If an item wasn't where the app put it, tap More on its stop, then Not here?, then tap where you found it. The app remembers that spot for that aisle and section in this store and uses it next time.", helpVideo('clip-nothere', 'Fixing an item that was somewhere else: More, Not here?, then tap the spot')),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
         li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.'),
@@ -4456,7 +4460,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.1.1';
 loadSettings();
 state.order = blankOrder();
 {
