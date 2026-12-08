@@ -416,9 +416,8 @@ body.view-edit .panel .sl{gap:2px}
 .card.whatsnew ul{margin:0;padding-left:20px;color:var(--mute);font-size:15px;display:flex;flex-direction:column;gap:4px}
 
 /* reading the order: the button to plan the route stays in reach while the list is checked */
-.ctabar{position:sticky;bottom:12px;z-index:4;display:flex;flex-direction:column;gap:6px;padding:10px;margin:0 -4px;border-radius:18px;background:color-mix(in srgb,var(--bg) 90%,transparent);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:var(--sh2);border:1px solid var(--line)}
+.ctabar{position:sticky;bottom:10px;z-index:4;display:flex;flex-direction:column;gap:4px;padding:8px 8px 8px;margin:0 -4px;border-radius:18px;background:color-mix(in srgb,var(--bg) 90%,transparent);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:var(--sh2);border:1px solid var(--line)}
 .ctabar .note{text-align:center}
-@media (max-width:900px){.ctabar{bottom:calc(var(--tabh) + var(--safeb) + 10px)}}
 .items li{gap:8px 6px;padding:10px;border-radius:14px}
 .items .rm{margin-left:auto;width:40px;height:40px;flex:none;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--mute);font-size:22px;line-height:1;display:grid;place-items:center;cursor:pointer}
 .items .rm:active{transform:scale(.94)}
@@ -455,3 +454,11 @@ body.view-edit .panel .sl{gap:2px}
 .confetti{position:fixed;inset:0;pointer-events:none;z-index:30;overflow:hidden}
 .confetti i{position:absolute;top:-16px;left:var(--x);width:9px;height:14px;border-radius:2px;background:var(--c);opacity:.95;animation:fall var(--d) cubic-bezier(.25,.6,.45,1) var(--w) forwards}
 @keyframes fall{to{transform:translate(var(--dx),105vh) rotate(var(--r));opacity:.9}}
+
+/* the store's name is on the store switcher right under the map, so the phone header keeps just the app's name */
+@media (max-width:900px){body.view-work .top .store,body.view-work .top .save{display:none}}
+/* a turning chevron on every fold-out */
+details>summary{list-style:none;gap:10px}
+details>summary::-webkit-details-marker{display:none}
+details>summary::after{content:"";width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:translateY(-2px) rotate(45deg);opacity:.55;transition:transform .2s;flex:none}
+details[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
