@@ -2,7 +2,7 @@
 // cache when there isn't. The big files (the text reader, help videos, the sample store) live in a cache of
 // their own that survives app updates; the app downloads them right after install (warmOffline in app.js),
 // so maps can be built and orders read with no signal at all.
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const SHELL_CACHE = 'sfs-shell-' + VERSION, FILES_CACHE = 'sfs-files-3';   // rename FILES_CACHE whenever a file under help/ or sample/ changes
 const CARRY = /\/vendor\//;                  // the reader's files never change, so they carry over to a new files cache
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];

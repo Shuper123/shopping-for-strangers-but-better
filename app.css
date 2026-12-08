@@ -462,3 +462,11 @@ details>summary{list-style:none;gap:10px}
 details>summary::-webkit-details-marker{display:none}
 details>summary::after{content:"";width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:translateY(-2px) rotate(45deg);opacity:.55;transition:transform .2s;flex:none}
 details[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
+
+/* help drawings and the glossary */
+.helpart{margin:12px 0;padding:10px;border-radius:14px;background:var(--panel);color:var(--ink)}
+.helpart svg{display:block;width:100%;height:auto;max-width:480px;margin:0 auto}
+.glossary{display:grid;grid-template-columns:max-content 1fr;gap:8px 14px;margin:8px 0}
+.glossary dt{font-weight:700}
+.glossary dd{margin:0}
+@media (max-width:420px){.glossary{grid-template-columns:1fr}.glossary dd{margin:-4px 0 6px}}
