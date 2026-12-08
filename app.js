@@ -1484,19 +1484,20 @@ const endPointer = e => {
       const r = gesture.box.r;
       if (r[2] - r[0] > 8 && r[3] - r[1] > 8) {
         if (state.mode === 'shelfbox') {
-          const c = state.sel.fixCode, m = state.marks, backs = state.step === 'backs';
+          const c = state.sel.fixCode, m = state.marks, quick = !!(state.sel.quick && state.sel.quick.code === c), backs = state.step === 'backs' || quick;
           m.shelfFix = { ...(m.shelfFix || {}), [c]: r.map(v => Math.round(v)) };
           if (m.turn) delete m.turn[c];
           if (backs) {                               // an even aisle of its own: its label goes at one end of what you drew
             const H = r[2] - r[0] >= r[3] - r[1];
             if (!codeOf(c)) m.codes.push({ c, x: Math.round(H ? r[0] + 4 : (r[0] + r[2]) / 2), y: Math.round(H ? (r[1] + r[3]) / 2 : r[1] + 4), st: 'u' });
             m.review = m.review.filter(x => x !== c);
-            m.backs = { ...(m.backs || {}), [c]: 'own' };
+            if (num(c) % 2 === 0) m.backs = { ...(m.backs || {}), [c]: 'own' };
           }
           regroup();
           const nb = m.blocks.find(b => b.codes.includes(c)); state.sel.block = nb ? nb.id : null;
           gesture.box = null; setMode('pan'); afterChange();
-          if (backs) askEnd(nb, c, () => { state.sel.back = nextBack(c); state.sel.shownBack = null; renderPanel(); draw(); });
+          if (quick) askEnd(nb, c, () => { state.sel.quick = null; const o = state.order; if (o.result) o.stale = true; scheduleSave(); flash(`${c} is on the map now`); renderAll(); });
+          else if (backs) askEnd(nb, c, () => { state.sel.back = nextBack(c); state.sel.shownBack = null; renderPanel(); draw(); });
         } else { state.marks.checkouts.push(r.map(v => Math.round(v))); afterChange(); }
       }
       else state.undo.pop();
@@ -2714,6 +2715,15 @@ function addAisleFrom(it) {
   state.sel.addCode = isSams() || (state.marks.backs || {})[code] === 'own' ? code : p + (n % 2 ? n : n - 1); state.sel.addFor = code;
   startFix([it], 'aisle');
 }
+// Straight from an order: an aisle that isn't on the map yet. Drag a box over its shelf, say which end is section 1,
+// and it's on the map for good, this order included. (A Sam's Club map labels sections, so there you tap the aisle.)
+function quickAddAisle(it) {
+  if (isSams()) { addAisleFrom(it); return; }
+  const code = fixCode(it.code);
+  state.sel.quick = { code };
+  setMode('shelfbox', { fixCode: code });
+  requestAnimationFrame(() => { fit(); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+}
 function addCodeAt(c, pt) {
   const m = state.marks;
   pushUndo();
@@ -2963,7 +2973,7 @@ function panelShop() {
         const missing = validCode(p.code) && !onMapCode(p.code);
         return el('div', { cls: 'unplaced' }, el('span', { text: `${p.it.name || 'Item'} (${p.code || 'no aisle'}): ${p.why}` }),
           el('div', { cls: 'row' },
-            missing ? el('button', { cls: 'btn small', text: `Add ${p.code} to the map`, on: { click: () => addAisleFrom(p.it) } }) : null,
+            missing ? el('button', { cls: 'btn small', text: `Add ${p.code} to the map`, on: { click: () => quickAddAisle(p.it) } }) : null,
             validCode(p.code) ? el('button', { cls: 'btn alt small', text: missing ? 'Just this item' : 'Place it on the map', on: { click: () => startFix([p.it], 'place') } }) : null));
       }),
       el('p', { cls: 'note', text: 'Adding an aisle saves it with the map, so every order after this one uses it. "Just this item" only saves this aisle and section.' })));
@@ -2989,7 +2999,8 @@ function panelShop() {
       el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
       el('button', { cls: 'rm', text: '×', title: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
       it.added ? el('span', { cls: 'tag new', text: `Added ${clock(it.added)}` }) : null,
-      onMap ? null : el('span', { cls: 'note bad', text: !code ? 'Needs an aisle.' : !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. Fix the aisle if it was misread.` }),
+      onMap ? null : el('span', { cls: 'note bad', text: !code ? 'Needs an aisle.' : !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. If it was misread, fix it; if the map is missing it, add it.` }),
+      !onMap && code && validCode(code) ? el('button', { cls: 'btn small', text: `Add ${code} to the map`, on: { click: () => quickAddAisle(it) } }) : null,
       onMap && it.read ? el('span', { cls: 'note', text: `Printed ${it.read.replace('read as ', '')}; taken as ${code}.` }) : null,
       it.check ? el('span', { cls: 'note bad', text: `Check this one: the ${it.check}.` }) : null));
   }
@@ -3107,7 +3118,7 @@ function renderPanel() {
   { const b = $('#dotsBtn'), st = state.tab === 'maps' && state.editing ? state.step : ''; b.hidden = !(st === 'map' || st === 'codes' || st === 'sections'); b.setAttribute('aria-pressed', String(state.showDots)); }
   if (k === 'work') { document.body.classList.toggle('shopping', !!state.order.result); renderNextbar(); keepAwake(); }
   // no route yet: on a phone the map shrinks to a strip so the order comes first
-  const home = k === 'work' && !state.order.result;
+  const home = k === 'work' && !state.order.result && state.mode !== 'shelfbox';      // drawing a shelf needs the full map
   if (document.body.classList.contains('storehome') !== home) { document.body.classList.toggle('storehome', home); requestAnimationFrame(() => { window.dispatchEvent(new Event('resize')); if (state.map) fit(); }); }
 }
 function renderProgress() {
@@ -4460,7 +4471,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.1';
+const APP_VERSION = '2.1.2';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4477,5 +4488,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
