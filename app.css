@@ -24,6 +24,7 @@ a{color:inherit}
 .brand .logo{width:32px;height:32px;flex:none}
 .brand .name{font-weight:800;font-size:17px;line-height:1.05;display:flex;flex-direction:column}
 .brand .name small{font-weight:600;font-size:12px;opacity:.7;letter-spacing:.02em}
+.brand .name .full{display:flex;flex-direction:column}.brand .name .short{display:none}
 .top .store{font-weight:600;font-size:14px;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34vw}
 .top .save{font-size:12px;opacity:.7;white-space:nowrap}
 .top .save.bad{color:#ff8a7a;opacity:1}
@@ -372,3 +373,85 @@ body.view-edit .panel .sl{gap:2px}
 .progline span{display:block;height:100%;background:var(--good)}
 .steps button.done .n{opacity:1;color:var(--good);font-weight:800}
 .steps button.done[aria-current=step] .n{color:inherit}
+
+/* ---------- 2.0: a calmer, friendlier coat of paint over the same layout ----------
+   Softer cards with a little depth, one clear orange action per screen, a short name in the phone header,
+   a pill behind the current tab, buttons that give under the thumb, and a small party when an order is done. */
+:root{--sh1:0 1px 2px rgba(16,19,22,.06),0 2px 6px rgba(16,19,22,.04);--sh2:0 10px 30px rgba(0,0,0,.22);--goodsoft:light-dark(#e3f5ec,#173527);--accentsoft:light-dark(#fff0ea,#3a1d14);
+  --go:linear-gradient(180deg,#f45a2c,#e0401a)}
+.num,.summary b,.sumtiles b,.stat b,.nextbar .num b,.nextbar .where b,.party .big{font-variant-numeric:tabular-nums}
+.btn,.chip,.storeswitch,.pastrow,.switchrow,.stops .stopmain,.storecard .pick,.vtools button,.nextbar .undo,.nextbar .show,.helpq{transition:transform .08s ease,background-color .15s,border-color .15s,box-shadow .15s}
+.btn:active:not(:disabled),.chip:active,.storeswitch:active,.pastrow:active,.switchrow:active,.vtools button:active:not(:disabled),.nextbar .undo:active,.nextbar .show:active{transform:scale(.96)}
+.btn.go{background:var(--go);border-color:transparent;box-shadow:0 2px 8px rgba(232,69,30,.28)}
+.btn.go:disabled{box-shadow:none}
+.card{border-radius:16px;box-shadow:var(--sh1)}
+.card.hero{background:radial-gradient(130% 160% at 100% 0%,rgba(232,69,30,.38),rgba(232,69,30,0) 55%),var(--top);border-radius:20px;padding:22px 20px}
+.card.hero h1{font-size:28px}
+.storeswitch{border-radius:16px;box-shadow:var(--sh1);background:var(--card)}
+.storecard{border-radius:18px;box-shadow:var(--sh1)}
+.storecard .row .btn.danger{margin-left:auto}
+.thumb{border-radius:12px}
+.top .store:empty{display:none}
+.top .store{padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.1);font-size:13px}
+@media (max-width:900px){
+  .brand .name .full{display:none}
+  .brand .name .short{display:block;font-size:18px;font-weight:800;letter-spacing:-.01em}
+  .tabs{box-shadow:0 -1px 0 rgba(255,255,255,.07),0 -6px 20px rgba(0,0,0,.18)}
+  .tabs button{opacity:.75;font-weight:700}
+  .tabs button svg{width:56px;height:30px;padding:3px 16px;border-radius:15px;transition:background-color .2s}
+  .tabs button[aria-current=page]{opacity:1;color:#fff}
+  .tabs button[aria-current=page] svg{background:var(--accent)}
+}
+@media (max-width:360px){.top .store{max-width:30vw}}
+
+/* first visit: what the app does, in three steps */
+.welcome{display:flex;flex-direction:column;gap:14px}
+.welcome ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px;counter-reset:w}
+.welcome li{display:flex;gap:12px;align-items:flex-start;counter-increment:w}
+.welcome li::before{content:counter(w);flex:none;width:30px;height:30px;border-radius:15px;display:grid;place-items:center;background:var(--accentsoft);color:var(--accent);font-weight:800;font-size:15px}
+.welcome li b{display:block;color:var(--ink)}
+.welcome li span{color:var(--mute);font-size:15px}
+.welcome .row .btn{flex:1 1 180px}
+.card.whatsnew{border-left:4px solid var(--accent)}
+.card.whatsnew ul{margin:0;padding-left:20px;color:var(--mute);font-size:15px;display:flex;flex-direction:column;gap:4px}
+
+/* reading the order: the button to plan the route stays in reach while the list is checked */
+.ctabar{position:sticky;bottom:12px;z-index:4;display:flex;flex-direction:column;gap:6px;padding:10px;margin:0 -4px;border-radius:18px;background:color-mix(in srgb,var(--bg) 90%,transparent);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:var(--sh2);border:1px solid var(--line)}
+.ctabar .note{text-align:center}
+@media (max-width:900px){.ctabar{bottom:calc(var(--tabh) + var(--safeb) + 10px)}}
+.items li{gap:8px 6px;padding:10px;border-radius:14px}
+.items .rm{margin-left:auto;width:40px;height:40px;flex:none;border-radius:12px;border:1px solid var(--line);background:transparent;color:var(--mute);font-size:22px;line-height:1;display:grid;place-items:center;cursor:pointer}
+.items .rm:active{transform:scale(.94)}
+.items .chip{min-height:40px}
+
+/* the route at a glance */
+.sumtiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.sumtiles div{display:flex;flex-direction:column;gap:1px;padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid var(--line)}
+.sumtiles b{font-size:24px;line-height:1.1;font-weight:800}
+.sumtiles span{font-size:12px;color:var(--mute);line-height:1.25}
+.sumtiles .good b{color:var(--good)}
+.progline{height:8px;border-radius:4px}
+.progline span{background:linear-gradient(90deg,var(--good),#2fd08a);transition:width .35s ease}
+.stops li{border-radius:14px}
+.stops li.next{background:color-mix(in srgb,var(--accent) 6%,var(--bg))}
+.stops li.done .num{background:var(--good);color:#fff}
+
+/* the next-stop bar */
+.nextbar .prog{height:5px}
+.nextbar .prog span{background:linear-gradient(90deg,var(--good),#2fd08a);transition:width .35s ease}
+.nextbar .gotit svg{width:22px;height:22px;flex:none}
+.nextbar .num{box-shadow:0 2px 8px rgba(232,69,30,.25)}
+@keyframes popin{0%{transform:scale(.8);opacity:.3}60%{transform:scale(1.06)}100%{transform:scale(1);opacity:1}}
+.nextbar.fresh .num,.nextbar.fresh .where b{animation:popin .32s ease-out}
+@media (max-width:900px){body.shopping .nextbar{border-radius:20px;box-shadow:0 10px 30px rgba(0,0,0,.28)}}
+
+/* an order done: a card with how it went, and a little confetti */
+.party{display:flex;flex-direction:column;gap:12px;text-align:center;align-items:center}
+.party .badge{width:72px;height:72px;border-radius:36px;display:grid;place-items:center;background:var(--goodsoft);color:var(--good);animation:popin .45s ease-out}
+.party .badge svg{width:40px;height:40px}
+.party h2{font-size:26px}
+.party .sumtiles{width:100%}
+.party .btn{width:100%}
+.confetti{position:fixed;inset:0;pointer-events:none;z-index:30;overflow:hidden}
+.confetti i{position:absolute;top:-16px;left:var(--x);width:9px;height:14px;border-radius:2px;background:var(--c);opacity:.95;animation:fall var(--d) cubic-bezier(.25,.6,.45,1) var(--w) forwards}
+@keyframes fall{to{transform:translate(var(--dx),105vh) rotate(var(--r));opacity:.9}}
