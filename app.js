@@ -104,7 +104,7 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto' };
+const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false };
 const buzz = p => { try { if (settings.buzz && navigator.vibrate) navigator.vibrate(p); } catch (e) { /* no vibration here */ } };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
@@ -2472,7 +2472,7 @@ function placeItems(items) {
   const out = [];
   for (const it of items) {
     const code = fixCode(it.code), p = pre(code), n = num(code), learned = validCode(code) && m.fixes && m.fixes[code + '|' + it.sec];
-    let pt = null, how = '', why = '';
+    let pt = null, how = '', why = '', geo = null;      // geo: the shelf or strip it's on, which end is section 1 and how wide a section is (for the glimpse)
     if (learned) { pt = learned; how = 'where you found it before'; }
     else if (!code || !p) why = 'No aisle';
     else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
@@ -2499,6 +2499,7 @@ function placeItems(items) {
         const len = H ? r[2] - r[0] : r[3] - r[1], known = secCountFor(shelfCode, b, len), om = maxSec[shelfCode] || 0;
         const cnt = Math.max(known, om <= SEC_JUMP * known ? om : 0), w = len / cnt, sec = Math.min(it.sec, cnt);
         const st = b.start || (H ? 'right' : 'bottom');
+        geo = { r, H, start: st, set: !!b.start, w, from: 0, cnt };
         let t;                                // distance along the shelf from its left/top end
         if (it.sec >= 100) t = st === 'right' || st === 'bottom' ? len + 12 : -12;    // end caps
         else if (!b.start && short) t = len / 2;                                      // a small fixture: its middle is close enough
@@ -2535,6 +2536,7 @@ function placeItems(items) {
           let before = 0, total = 0;
           for (let k = 1; k <= last; k++) { if (elsewhere(k)) continue; total += cntOf(k); if (k < (own ? 1 : n)) before += cntOf(k); }
           const w = Math.min(secPx, L / Math.max(total, 1)), t = Math.min(L - w / 2, (before + sec - 0.5) * w);
+          geo = { r: zs.r, H, start: zst, set: true, w, from: before, cnt: cntOf(n), area: zk };
           const a = zst === 'right' || zst === 'bottom' ? hi - t : lo + t;
           const near = cells.filter(c => Math.abs(along(c) - a) <= cz * 0.75), use = near.length ? near : [cells.reduce((best, c) => Math.abs(along(c) - a) < Math.abs(along(best) - a) ? c : best)];
           const cross = use.reduce((sum, c) => sum + (H ? c[1] : c[0]), 0) / use.length;
@@ -2544,6 +2546,7 @@ function placeItems(items) {
           const cells = [...m.zones.cells[zk]].map(k => k.split(',').map(Number)), cz = m.zones.cell;
           const cx = cells.reduce((s, c) => s + c[0], 0) / cells.length, cy = cells.reduce((s, c) => s + c[1], 0) / cells.length;
           pt = [(cx + 0.5) * cz, (cy + 0.5) * cz]; how = 'middle of its area: draw a number line in Displays to place it exactly';
+          geo = { r: [Math.min(...cells.map(c => c[0])) * cz, Math.min(...cells.map(c => c[1])) * cz, (Math.max(...cells.map(c => c[0])) + 1) * cz, (Math.max(...cells.map(c => c[1])) + 1) * cz], area: zk };
         }
       } else {
         const lab = codeOf(shelfCode) || codeOf(code);
@@ -2553,7 +2556,7 @@ function placeItems(items) {
     }
     const cell = pt ? snapCell(G, pt[0], pt[1]) : -1;
     if (pt && cell < 0) why = 'No floor near it';
-    out.push({ it, code, x: pt && pt[0], y: pt && pt[1], cell: why ? -1 : cell, how, why });
+    out.push({ it, code, x: pt && pt[0], y: pt && pt[1], cell: why ? -1 : cell, how, why, geo });
   }
   return out;
 }
@@ -3078,9 +3081,71 @@ const svgIcon = d => { const ns = 'http://www.w3.org/2000/svg', svg = document.c
   svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true'); path.setAttribute('d', d);
   path.setAttribute('fill', 'none'); path.setAttribute('stroke', 'currentColor'); path.setAttribute('stroke-width', '2'); path.setAttribute('stroke-linejoin', 'round');
   svg.append(path); return svg; };
+// A glimpse of the map for the sliver, where the full map doesn't fit: the area around the next item, its shelf or
+// display strip in gold with a tick at each section and a 1 at the end section 1 is counted from, the walk in red,
+// the other stops as dots and the item itself marked with its section number. A quick check that the sections line
+// up with the store, without leaving split screen.
+const isSliver = () => matchMedia('(max-width:900px) and (max-height:330px)').matches;
+function drawGlimpse(c, st, p) {
+  if (!state.map || !c.isConnected) return;
+  const box = c.getBoundingClientRect(), d = devicePixelRatio || 1, W = Math.max(40, box.width), H = Math.max(40, box.height);
+  c.width = Math.round(W * d); c.height = Math.round(H * d);
+  const g = c.getContext('2d'), route = state.order.result, ft = pxPerFoot() || 3, geo = p.geo;
+  let b = geo ? [...geo.r] : [st.x, st.y, st.x, st.y];
+  b = [Math.min(b[0], st.x), Math.min(b[1], st.y), Math.max(b[2], st.x), Math.max(b[3], st.y)];
+  // keep the shelf clear of the label on top and the item name below, with room at the sides for the end badges
+  const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2, top = 42, bot = 30, side = 26, ih = Math.max(30, H - top - bot);
+  const s = Math.min((W - 2 * side) / Math.max(50 * ft, b[2] - b[0]), ih / Math.max(20 * ft, b[3] - b[1])), tx = W / 2 - cx * s, ty = top + ih / 2 - cy * s;
+  const scr = (x, y) => ({ x: x * s + tx, y: y * s + ty });
+  g.setTransform(d, 0, 0, d, 0, 0); g.fillStyle = '#eef0f3'; g.fillRect(0, 0, W, H);
+  g.setTransform(d * s, 0, 0, d * s, d * tx, d * ty); g.imageSmoothingEnabled = true; g.drawImage(state.map.src, 0, 0);
+  if (route) {                                       // the walk, as on the big map
+    g.lineJoin = 'round'; g.lineCap = 'round';
+    for (const [w, col] of [[6, 'rgba(255,255,255,.85)'], [3.5, '#e8251a']]) {
+      g.strokeStyle = col; g.lineWidth = w / s;
+      for (const path of route.paths) { if (path.length < 2) continue; g.beginPath(); g.moveTo(path[0][0], path[0][1]); for (let i = 1; i < path.length; i++) g.lineTo(path[i][0], path[i][1]); g.stroke(); }
+    }
+  }
+  g.setTransform(d, 0, 0, d, 0, 0);
+  const badge = (q, text, col, ink = '#fff', small = false) => {
+    const hh = small ? 16 : 20; g.font = `800 ${small ? 10 : 12}px system-ui,sans-serif`; const bw = Math.max(hh, g.measureText(text).width + 10);
+    g.fillStyle = col; g.beginPath(); g.roundRect ? g.roundRect(q.x - bw / 2, q.y - hh / 2, bw, hh, hh / 2) : g.rect(q.x - bw / 2, q.y - hh / 2, bw, hh); g.fill();
+    g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.stroke(); g.fillStyle = ink; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, q.x, q.y + 0.5);
+  };
+  if (geo) {                                         // its shelf or strip in gold, and the sections along it
+    const a = scr(geo.r[0], geo.r[1]), z = scr(geo.r[2], geo.r[3]);
+    g.fillStyle = 'rgba(210,153,34,.22)'; g.strokeStyle = '#b7791f'; g.lineWidth = 2;
+    g.fillRect(a.x, a.y, z.x - a.x, z.y - a.y); g.strokeRect(a.x, a.y, z.x - a.x, z.y - a.y);
+    if (geo.start && geo.w > 0 && geo.cnt > 0) {
+      const Hh = geo.H, len = Hh ? geo.r[2] - geo.r[0] : geo.r[3] - geo.r[1], rev = geo.start === 'right' || geo.start === 'bottom';
+      const at = t => { const u = rev ? len - t : t; return Hh ? [geo.r[0] + u, (geo.r[1] + geo.r[3]) / 2] : [(geo.r[0] + geo.r[2]) / 2, geo.r[1] + u]; };
+      const half = Math.max(5, (Hh ? z.y - a.y : z.x - a.x) / 2 + 3);
+      g.strokeStyle = 'rgba(120,80,10,.85)'; g.lineWidth = 1.5;
+      for (let k = 0; k <= geo.cnt; k++) {
+        const t = (geo.from + k) * geo.w; if (t > len + 0.5) break;
+        const q = scr(...at(t)); g.beginPath();
+        if (Hh) { g.moveTo(q.x, q.y - half); g.lineTo(q.x, q.y + half); } else { g.moveTo(q.x - half, q.y); g.lineTo(q.x + half, q.y); }
+        g.stroke();
+      }
+      const e = shelfEnd(geo.r, geo.start), q1 = scr(e[0], e[1]), off = { left: [-12, 0], right: [12, 0], top: [0, -12], bottom: [0, 12] }[geo.start];
+      badge({ x: q1.x + off[0], y: q1.y + off[1] }, '1', geo.set ? '#b7791f' : '#8c959f');
+      const far = scr(...at(Math.min(len, (geo.from + geo.cnt) * geo.w))), fo = [-off[0], -off[1]];
+      badge({ x: far.x + fo[0], y: far.y + fo[1] }, String(geo.cnt), 'rgba(255,255,255,.95)', '#7a4b00', true);
+    }
+  }
+  if (route) {                                       // the other stops as dots, the next item marked with its section
+    for (const x of route.stops) { if (x === st) continue; const q = scr(x.x, x.y), done = stopDone(x);
+      g.fillStyle = done ? '#8c959f' : '#101316'; g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.beginPath(); g.arc(q.x, q.y, done ? 3.5 : 5, 0, 7); g.fill(); g.stroke(); }
+  }
+  const q = scr(p.x, p.y);
+  g.fillStyle = 'rgba(232,69,30,.25)'; g.beginPath(); g.arc(q.x, q.y, 16, 0, 7); g.fill();
+  badge(q, p.it.sec >= 100 ? 'end' : String(p.it.sec), '#e8451e');
+}
+let glimpseTimer = 0;
+addEventListener('resize', () => { clearTimeout(glimpseTimer); glimpseTimer = setTimeout(() => { if (settings.glimpse && state.tab === 'shop' && state.order.result) renderNextbar(); }, 120); });
 let barKey = '';
 function renderNextbar() {
-  const bar = $('#nextbar'); bar.replaceChildren(); bar.classList.remove('menu');
+  const bar = $('#nextbar'); bar.replaceChildren(); bar.classList.remove('menu', 'glimpse');
   const nb = { append: (...xs) => bar.append(...xs.filter(Boolean)) };      // leave out parts that don't apply
   const r = state.tab === 'shop' && state.map && state.order.result; if (!r) return;
   const k = r.stops.findIndex(x => !stopDone(x)), n = r.stops.length, doneN = r.stops.filter(stopDone).length;
@@ -3113,17 +3178,30 @@ function renderNextbar() {
     el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null,
     (o.flags || {})[p.it.id] ? el('span', { cls: 'tag flag', text: 'Review' }) : null);
   const sec = cur.it.sec;
+  const got = el('button', { cls: 'btn go gotit', 'aria-label': 'Got it', on: { click: () => markItem(st, cur, true) } }, svgIcon('M5 12.5l4.5 4.5L19 7.5'), 'Got it');
+  const dots = el('button', { cls: 'iconbtn dots', 'aria-label': 'More for this item: save for the end, mark for review', title: 'Save for the end, mark for review', on: { click: () => { state.barMenu = cur.it.id; renderNextbar(); } } },
+    el('span', { 'aria-hidden': 'true', text: '⋯' }));
+  const mapIcon = () => svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z');
+  if (settings.glimpse && isSliver() && state.map) {   // the sliver with a little map in place of the item row
+    bar.classList.add('glimpse');
+    const c = el('canvas', { cls: 'gl', role: 'img', 'aria-label': `Map around ${cur.code}, section ${sec}` });
+    nb.append(prog, el('div', { cls: 'glwrap' }, c,
+        el('span', { cls: 'gllabel' }, el('span', { cls: 'glnum', text: `${k + 1}/${n}` }), el('b', { text: cur.code }), el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` })),
+        el('span', { cls: 'glname', text: cur.it.name || '' })),
+      el('div', { cls: 'glside' }, got, el('div', { cls: 'glrow' }, undo, dots,
+        el('button', { cls: 'iconbtn glclose', 'aria-label': 'Hide the map', title: 'Hide the map', on: { click: () => { settings.glimpse = false; saveSettings(); renderNextbar(); } } }, el('span', { 'aria-hidden': 'true', text: '✕' })))));
+    requestAnimationFrame(() => drawGlimpse(c, st, cur));
+    const key = `${k}|${cur.it.id}`; if (key !== barKey) barKey = key;
+    return;
+  }
   nb.append(prog,
     el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
     el('span', { cls: 'where' }, el('b', { text: cur.code }), el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` })),
     el('span', { cls: 'items1' }, item(cur)),
     also ? el('span', { cls: 'after', text: `Then also here: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
-    undo,
-    el('button', { cls: 'iconbtn dots', 'aria-label': 'More for this item: save for the end, mark for review', title: 'Save for the end, mark for review', on: { click: () => { state.barMenu = cur.it.id; renderNextbar(); } } },
-      el('span', { 'aria-hidden': 'true', text: '⋯' })),
-    el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } },
-      svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z')),
-    el('button', { cls: 'btn go gotit', 'aria-label': 'Got it', on: { click: () => markItem(st, cur, true) } }, svgIcon('M5 12.5l4.5 4.5L19 7.5'), 'Got it'));
+    undo, dots,
+    el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => { if (isSliver()) { settings.glimpse = true; saveSettings(); renderNextbar(); } else centerOn(st.x, st.y, Math.max(state.view.s, 0.6)); } } }, mapIcon()),
+    got);
   const key = `${k}|${cur.it.id}`;
   if (key !== barKey) { const first = !barKey; barKey = key; if (!first) { bar.classList.remove('fresh'); void bar.offsetWidth; bar.classList.add('fresh'); setTimeout(() => bar.classList.remove('fresh'), 450); } }
 }
@@ -4654,6 +4732,7 @@ function pageHelp() {
       step('', 'From order to route', 'On the Shop tab, pick the store, choose your order screenshots and tap Find the route. The map draws the walk and the list shows the stops in order.', 'clip-shop', 'Reading an order and following the route'),
       el('ul', {},
         li(b('Got it '), 'checks off the item shown in the bar at the top, one at a time in route order, the way Spark asks for them. Tap any stop in the list to check it off out of order, and the undo arrow takes back the last one. When everything is checked off, Done takes you back to the store screen.'),
+        li(b('Split screen with Spark '), "works at any size. In a thin strip the bar is the whole app; tap the map pin to swap the item row for a small map of where it is. The shelf is gold with a tick at each section, a 1 at the end section 1 is counted from and the section count at the other end, and the red dot shows the item's section. It's a quick check that the sections match the store. The ✕ goes back to the plain bar, and the app remembers which one you like."),
         li(b('Mark where A32 is '), "An even aisle is normally the back of the odd one before it (A32 behind A31). A wall has no back, so a wall like a meat department can be an even aisle of its own. If an even aisle's items were somewhere else entirely, tap More, then Mark where A32 is, and tap the end of its real shelf. Every order after that uses it."),
         li(b('Not here? '), "If an item wasn't where the app put it, tap More on its stop, then Not here?, then tap where you found it. The app remembers that spot for that aisle and section in this store and uses it next time.", helpVideo('clip-nothere', 'Fixing an item that was somewhere else: More, Not here?, then tap the spot')),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
@@ -4737,7 +4816,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.5';
+const APP_VERSION = '2.1.6';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4754,5 +4833,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { zoneKey, displayPalette, zoneColor, buildReport, issueText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, issueText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
