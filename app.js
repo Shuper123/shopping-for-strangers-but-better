@@ -2053,7 +2053,7 @@ function findBadges(img) {
   return out;
 }
 function parseOrder(lines, badges = []) {
-  const items = [], skip = /^(\$|perishable\b|shopping preview|start shopping|qty\b|substitut)|^(show|hide) map\s*$|^[\W\d_]*$/i;
+  const items = [], skip = /^(\$|perishable\b|shopping preview|start shopping|qty\b|substitut|item location\b|location unavailable)|^(show|hide) map\s*$|^[\W\d_]*$/i;
   const gaps = []; for (let i = 1; i < lines.length; i++) { const g = lines[i].y - lines[i - 1].y; if (g > 0 && g < 200) gaps.push(g); }
   gaps.sort((a, b) => a - b);
   const lineGap = gaps.length ? gaps[gaps.length >> 2] : 30;           // spacing inside an item's name; between items is wider
@@ -2080,7 +2080,8 @@ function parseOrder(lines, badges = []) {
     }
     if (l.price) {
       // an item whose aisle line couldn't be read at all: keep it, flagged, rather than dropping it
-      if (!open) { const name = nameOf(since, l.y); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), check: "aisle line couldn't be read" }); }
+      // (Spark prints "Item location unavailable" when it doesn't know where an item is: then there's nothing to misread)
+      if (!open) { const name = nameOf(since, l.y), na = since.some(x => /location\s*unavailable|unavailable/i.test(x.t)); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
       since = []; open = false; continue;
     }
     since.push(l);
@@ -2224,7 +2225,7 @@ function showLog(L) {
   if (latest && latest.order) for (const ids of latest.order) for (const id of ids) if (byId[id] && !seen.has(id)) row(byId[id], 0);
   for (const it of L.items) if (!seen.has(it.id)) row(it, 0);
   const evText = x => ({ read: `Read ${x.n} items${x.update ? ` (update, ${x.added || 0} new)` : ''}${x.secs ? ` in ${x.secs} s` : ''}`, route: `Route${x.from === 'here' ? ' from where you were' : ''}: ${x.stops} stops, about ${x.feet ? x.feet.toLocaleString() : '?'} ft`,
-    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off', later: `Saved for the end: ${x.what}`, review: `Marked for review${x.what ? ': ' + x.what : ''}`, unreview: 'Unmarked for review', reviewnote: 'Review note', reviewed: 'Reviewed', report: `Report saved${x.file ? ': ' + x.file : ''}` })[x.e] || x.e;
+    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off', later: `Saved for the end: ${x.what}`, review: `Marked for review${x.what ? ': ' + x.what : ''}`, unreview: 'Unmarked for review', reviewnote: 'Review note', reviewed: 'Reviewed', plan: `${x.what}: ${({ end: 'left for the end', watch: 'look along the way', guess: 'best guess on the map' })[x.to] || x.to}`, notfound: `Couldn't find ${x.what || 'an item'}`, report: `Report saved${x.file ? ': ' + x.file : ''}` })[x.e] || x.e;
   body.classList.add('big');
   body.replaceChildren(el('h3', { text: `${L.store.name || 'Order'} · ${fmtDate(L.started)}, ${clock(L.started)}` }),
     ...lines.map(t => el('p', { text: t })),
@@ -2473,7 +2474,8 @@ function placeItems(items) {
   for (const it of items) {
     const code = fixCode(it.code), p = pre(code), n = num(code), learned = validCode(code) && m.fixes && m.fixes[code + '|' + it.sec];
     let pt = null, how = '', why = '', geo = null;      // geo: the shelf or strip it's on, which end is section 1 and how wide a section is (for the glimpse)
-    if (learned) { pt = learned; how = 'where you found it before'; }
+    if (!code && it.guess) { pt = it.guess; how = 'your best guess: Spark has no location for it'; }
+    else if (learned) { pt = learned; how = 'where you found it before'; }
     else if (!code || !p) why = 'No aisle';
     else if (!validCode(code)) why = 'Check this aisle: part of it was unclear';
     else if (!sams && n % 2 === 0 && (m.backs || {})[code] === 'own' && !byCode.has(code)) why = `${code} isn't on the map yet`;
@@ -2636,7 +2638,7 @@ const sideNames = (pts, word) => {
 };
 const stopKey = st => st.items.map(p => p.it.id).join('+');
 const stopDone = st => st.items.every(p => state.order.done[p.it.id]);
-const stopWhere = st => st.items[0].code + (st.items.every(p => p.it.sec === st.items[0].it.sec) ? ` · section ${st.items[0].it.sec}` : '');
+const stopWhere = st => !st.items[0].code ? 'Your best guess (no location)' : st.items[0].code + (st.items.every(p => p.it.sec === st.items[0].it.sec) ? ` · section ${st.items[0].it.sec}` : '');
 function stopRank(st) {
   const o = state.order, pins = st.items.map(p => o.pins[p.it.id]);
   if (pins.includes('first')) return 0;
@@ -2791,6 +2793,13 @@ function foundHere(pt) {
     askEnd(b, c, () => { if (o.result) reroute(); else renderPanel(); });
     return;
   }
+  if (state.sel.fixKind === 'guess') {          // this order only: there's no aisle and section to remember it by
+    for (const it of its) { it.guess = [Math.round(pt.x), Math.round(pt.y)]; it.plan = 'guess'; }
+    logEvent('plan', { what: its.map(it => it.name || 'item').join(', '), to: 'guess', at: [Math.round(pt.x), Math.round(pt.y)] });
+    flash('Best guess saved. It goes on the route there.');
+    saveOrder(); if (o.result) reroute(); else renderPanel();
+    return;
+  }
   pushUndo();
   let saved = 0;
   for (const it of its) { const code = fixCode(it.code); if (validCode(code)) { m.fixes = { ...(m.fixes || {}), [code + '|' + it.sec]: [Math.round(pt.x), Math.round(pt.y)] }; saved++; } }
@@ -2805,11 +2814,36 @@ function foundHere(pt) {
     saveOrder(); if (o.result) reroute(); else renderPanel();
   }
 }
+// ---------- items with no location ----------
+// Spark sometimes doesn't know where an item is ("Item location unavailable"), and then there's no aisle to route by.
+// The driver picks: leave it for the end, as Spark does; look for it along the way (it shows first as a heads-up, then
+// waits at the end if it didn't turn up); or a best guess tapped on the map, which routes it like any other stop.
+const noLoc = it => !fixCode(it.code) && !it.guess;
+const looseLeft = () => state.order.items.filter(it => noLoc(it) && !state.order.done[it.id]);
+const allDone = r => !!r && r.stops.every(stopDone) && !looseLeft().length;
+const PLANS = [['end', 'Leave for the end'], ['watch', 'Look along the way'], ['guess', 'Best guess on the map']];
+function setPlan(it, plan) {
+  const o = state.order;
+  it.plan = plan; delete it.ack;
+  if (plan !== 'guess' && it.guess) { delete it.guess; if (o.result) o.stale = true; }
+  logEvent('plan', { what: it.name || 'item', to: plan });
+  if (plan === 'guess') { window.scrollTo({ top: 0, behavior: 'smooth' }); startFix([it], 'guess'); return; }
+  saveOrder(); renderPanel();
+}
+function checkLoose(it, found = true) {
+  const o = state.order;
+  o.done[it.id] = Date.now(); state.barMenu = null;
+  logEvent(found ? 'check' : 'notfound', { where: 'no location', ids: [it.id], what: it.name || '' });
+  buzz(15);
+  if (allDone(o.result)) { logEvent('finished'); setTimeout(celebrate, 250); }
+  renderPanel(); draw();
+}
+const planChips = it => el('div', { cls: 'chips plan' }, ...PLANS.map(([k, t]) => el('button', { cls: 'chip', 'aria-pressed': String(k === 'guess' ? !!it.guess : !it.guess && (it.plan || 'end') === k), text: k === 'guess' && it.guess ? 'Best guess: move it' : t, on: { click: () => setPlan(it, k) } })));
 function markStop(st, on) {
   const o = state.order, t = Date.now();
   for (const p of st.items) { if (on) o.done[p.it.id] = t; else delete o.done[p.it.id]; }
   logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: st.items.map(p => p.it.id) });
-  if (on && o.result && o.result.stops.every(stopDone)) { logEvent('finished'); setTimeout(celebrate, 250); }
+  if (on && allDone(o.result)) { logEvent('finished'); setTimeout(celebrate, 250); }
   renderPanel(); draw();
 }
 function markItem(st, p, on) {
@@ -2817,14 +2851,14 @@ function markItem(st, p, on) {
   if (on) o.done[p.it.id] = Date.now(); else delete o.done[p.it.id];
   logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: [p.it.id] });
   if (on) buzz(15);
-  if (on && r && r.stops.every(stopDone)) { logEvent('finished'); setTimeout(celebrate, 250); }
+  if (on && allDone(r)) { logEvent('finished'); setTimeout(celebrate, 250); }
   renderPanel(); draw();
 }
 // Done with the order: back to the store's home, with this one kept as the last order
 function finishOrder() {
   const o = state.order;
   const lastE = o.log && o.log.events[o.log.events.length - 1];
-  if (o.result && o.result.stops.every(stopDone) && !(lastE && lastE.e === 'finished')) logEvent('finished');
+  if (allDone(o.result) && !(lastE && lastE.e === 'finished')) logEvent('finished');
   Object.assign(o, { result: null, home: true, open: null, reviewing: reviewIds().length && !o.reviewed ? true : false });
   state.barMenu = null;
   saveOrder(); renderAll(); if (o.reviewing) window.scrollTo({ top: 0 });
@@ -2832,7 +2866,7 @@ function finishOrder() {
 // The last item checked off: a card with how the order went, and a little confetti (none when the phone asks for less motion)
 function celebrate() {
   const o = state.order, r = o.result, L = o.log;
-  if (!r || !r.stops.every(stopDone)) return;
+  if (!allDone(r)) return;
   const key = L ? L.id : 'order'; if (o.partied === key) return; o.partied = key;
   buzz([40, 70, 40]);
   const f = L ? logFacts(L) : null, t0 = f ? (f.firstRoute ? f.firstRoute.t : f.first) : 0, took = t0 ? Date.now() - t0 : 0;
@@ -3139,7 +3173,7 @@ function drawGlimpse(c, st, p) {
   }
   const q = scr(p.x, p.y);
   g.fillStyle = 'rgba(232,69,30,.25)'; g.beginPath(); g.arc(q.x, q.y, 16, 0, 7); g.fill();
-  badge(q, p.it.sec >= 100 ? 'end' : String(p.it.sec), '#e8451e');
+  badge(q, !p.code ? '?' : p.it.sec >= 100 ? 'end' : String(p.it.sec), '#e8451e');
 }
 let glimpseTimer = 0;
 addEventListener('resize', () => { clearTimeout(glimpseTimer); glimpseTimer = setTimeout(() => { if (settings.glimpse && state.tab === 'shop' && state.order.result) renderNextbar(); }, 120); });
@@ -3158,6 +3192,23 @@ function renderNextbar() {
   const undo = anyDone ? el('button', { cls: 'iconbtn undo', 'aria-label': 'Undo the last check', title: 'Undo the last check', on: { click: () => { const b = lastDone(); if (b) markItem(b.st, b.p, false); } } },
     el('span', { 'aria-hidden': 'true', text: '↶' })) : null;
   const prog = el('span', { cls: 'prog', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * doneN / n)}%` }));
+  // items Spark has no location for: a heads-up first for ones to look for along the way, then, once every stop is
+  // checked off, each one still not found, last
+  const loose = looseLeft(), card = (it, head, note, acts) => {
+    bar.classList.add('menu');
+    nb.append(prog, el('span', { cls: 'mtitle' }, el('span', { cls: 'tag flag', text: head }), el('b', { cls: 'nm', text: it.name || 'Item' })),
+      el('span', { cls: 'mnote', text: note }), el('div', { cls: 'macts' }, ...acts));
+  };
+  const lmenu = String(state.barMenu || '').startsWith('loose:') && loose.find(it => 'loose:' + it.id === state.barMenu);
+  if (lmenu) { card(lmenu, 'No location', 'Found it, or picked a substitute?', [el('button', { cls: 'btn go', text: 'Got it', on: { click: () => checkLoose(lmenu) } }), el('button', { cls: 'btn alt', text: 'Close', on: { click: () => { state.barMenu = null; renderNextbar(); } } })]); return; }
+  const heads = loose.find(it => it.plan === 'watch' && !it.ack);
+  const unknown = it => it.noloc ? "Spark doesn't know where this is." : 'No aisle for this one.';
+  if (heads) { card(heads, heads.noloc ? 'No location' : 'No aisle', `${unknown(heads)} Keep an eye out as you shop, or pick a substitute.`,
+    [el('button', { cls: 'btn go', text: 'Got it', on: { click: () => checkLoose(heads) } }), el('button', { cls: 'btn alt', text: "I'll watch for it", on: { click: () => { heads.ack = true; saveOrder(); renderNextbar(); } } })]); return; }
+  if (k < 0 && loose.length) { const it = loose[0];
+    card(it, it.noloc ? 'Last: no location' : 'Last: no aisle', it.plan === 'watch' ? "Didn't turn up on the way. Ask someone, look once more, or pick a substitute." : `${unknown(it)} Ask someone, look for it, or pick a substitute.`,
+      [el('button', { cls: 'btn go', text: 'Got it', on: { click: () => checkLoose(it) } }), el('button', { cls: 'btn alt', text: "Couldn't find it", on: { click: () => checkLoose(it, false) } })]); return; }
+  const watching = loose.filter(it => it.plan === 'watch');
   if (k < 0) { nb.append(prog, el('span', { cls: 'where' }, el('b', { text: 'All done' })), el('span', { cls: 'items1', text: `Head to ${r.endName}.` }), undo,
     el('button', { cls: 'btn go gotit', text: 'Done', on: { click: finishOrder } })); return; }
   // one item at a time, the way Spark asks for them: the next one not yet checked off at this stop
@@ -3170,6 +3221,7 @@ function renderNextbar() {
         last ? null : el('button', { cls: 'btn alt', text: 'Save for the end', on: { click: () => saveForEnd(st, cur) } }),
         el('button', { cls: 'btn alt', text: flagged ? 'Unmark review' : 'Mark for review', on: { click: () => markReview(st, cur, !flagged) } }),
         el('button', { cls: 'btn alt nothere', text: 'Not here?', on: { click: () => { state.barMenu = null; startFix([cur.it], 'found'); } } }),
+        ...looseLeft().filter(it => it.plan === 'watch').map(it => el('button', { cls: 'btn alt', text: `Found: ${(it.name || 'item').slice(0, 24)}`, on: { click: () => checkLoose(it) } })),
         el('button', { cls: 'btn alt', text: 'Close', on: { click: () => { state.barMenu = null; renderNextbar(); } } })));
     return;
   }
@@ -3186,7 +3238,7 @@ function renderNextbar() {
     bar.classList.add('glimpse');
     const c = el('canvas', { cls: 'gl', role: 'img', 'aria-label': `Map around ${cur.code}, section ${sec}` });
     nb.append(prog, el('div', { cls: 'glwrap' }, c,
-        el('span', { cls: 'gllabel' }, el('span', { cls: 'glnum', text: `${k + 1}/${n}` }), el('b', { text: cur.code }), el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` })),
+        el('span', { cls: 'gllabel' }, el('span', { cls: 'glnum', text: `${k + 1}/${n}` }), el('b', { text: cur.code || 'Guess' }), el('span', { text: !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
         el('span', { cls: 'glname', text: cur.it.name || '' })),
       el('div', { cls: 'glside' }, got, el('div', { cls: 'glrow' }, undo, dots,
         el('button', { cls: 'iconbtn glclose', 'aria-label': 'Hide the map', title: 'Hide the map', on: { click: () => { settings.glimpse = false; saveSettings(); renderNextbar(); } } }, el('span', { 'aria-hidden': 'true', text: '✕' })))));
@@ -3196,9 +3248,10 @@ function renderNextbar() {
   }
   nb.append(prog,
     el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
-    el('span', { cls: 'where' }, el('b', { text: cur.code }), el('span', { text: sec >= 100 ? 'end cap' : `section ${sec}` })),
+    el('span', { cls: 'where' }, el('b', { text: cur.code || 'Guess' }), el('span', { text: !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
     el('span', { cls: 'items1' }, item(cur)),
-    also ? el('span', { cls: 'after', text: `Then also here: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
+    watching.length ? el('button', { cls: 'after watch', text: `Watching for: ${watching.map(it => it.name || 'item').join(', ')}. Tap when found`, on: { click: () => { state.barMenu = 'loose:' + watching[0].id; renderNextbar(); } } })
+      : also ? el('span', { cls: 'after', text: `Then also here: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
     undo, dots,
     el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => { if (isSliver()) { settings.glimpse = true; saveSettings(); renderNextbar(); } else centerOn(st.x, st.y, Math.max(state.view.s, 0.6)); } } }, mapIcon()),
     got);
@@ -3304,8 +3357,16 @@ function panelShop() {
           pinned ? el('button', { cls: 'btn alt small', text: 'Unpin', on: { click: () => setPin(null) } }) : null) : null));
     });
     out.push(el('p', { cls: 'note', text: 'Tap a stop to check it off. More has Not here?, Save for the end and Mark for review.' }), list);
-    if (r.unplaced.length) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'Not on the route' }),
-      ...r.unplaced.map(p => {
+    const lost = o.items.filter(noLoc);
+    if (lost.length) out.push(el('div', { cls: 'card' }, el('b', { text: 'No location' }),
+      el('p', { cls: 'note', text: 'These have no aisle. Pick what happens to each: left for the end, looked for along the way (shown first, then at the end if it didn\'t turn up), or a best guess on the map.' }),
+      ...lost.map(it => el('div', { cls: 'unplaced' }, el('span', {}, el('b', { text: it.name || 'Item' }), o.done[it.id] ? el('span', { cls: 'tag', text: 'Checked off' }) : null),
+        planChips(it),
+        o.done[it.id] ? el('button', { cls: 'btn alt small', text: 'Undo check', on: { click: () => { delete o.done[it.id]; logEvent('uncheck', { where: 'no location', ids: [it.id] }); renderPanel(); } } })
+          : el('button', { cls: 'btn small', text: 'Got it', on: { click: () => checkLoose(it) } })))));
+    const unplaced = r.unplaced.filter(p => !noLoc(p.it));
+    if (unplaced.length) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'Not on the route' }),
+      ...unplaced.map(p => {
         const missing = validCode(p.code) && !onMapCode(p.code);
         return el('div', { cls: 'unplaced' }, el('span', { text: `${p.it.name || 'Item'} (${p.code || 'no aisle'}): ${p.why}` }),
           el('div', { cls: 'row' },
@@ -3315,8 +3376,8 @@ function panelShop() {
       el('p', { cls: 'note', text: 'Adding an aisle saves it with the map, so every order after this one uses it. "Just this item" only saves this aisle and section.' })));
   }
   // the item list
-  const unsure = o.items.filter(it => it.check || !onMapCode(fixCode(it.code))).length;
-  const fix = el('details', { open: (o.itemsOpen != null ? o.itemsOpen : !r || unsure) ? true : undefined, on: { toggle: e => { o.itemsOpen = e.target.open; } } }, el('summary', { text: `Items (${o.items.length})${unsure ? `, ${unsure} to check` : ''}` }));
+  const unsure = o.items.filter(it => fixCode(it.code) && (it.check || !onMapCode(fixCode(it.code)))).length, nol = o.items.filter(it => !fixCode(it.code)).length;
+  const fix = el('details', { open: (o.itemsOpen != null ? o.itemsOpen : !r || unsure) ? true : undefined, on: { toggle: e => { o.itemsOpen = e.target.open; } } }, el('summary', { text: `Items (${o.items.length})${unsure ? `, ${unsure} to check` : ''}${nol ? `, ${nol} with no location` : ''}` }));
   const rows = el('ul', { cls: 'list items' });
   const nextLetter = l => ({ '': 'A', A: 'B', B: 'C', C: 'D', D: '' })[l || ''];
   for (const it of o.items) {
@@ -3335,10 +3396,12 @@ function panelShop() {
       el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
       el('button', { cls: 'rm', text: '×', title: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
       it.added ? el('span', { cls: 'tag new', text: `Added ${clock(it.added)}` }) : null,
-      onMap ? null : el('span', { cls: 'note bad', text: !code ? 'Needs an aisle.' : !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. If it was misread, fix it; if the map is missing it, add it.` }),
+      !code ? el('span', { cls: 'note', text: it.noloc ? 'Spark has no location for this item.' : it.guess ? 'No aisle; your best guess on the map is used.' : "No aisle for this item. If Spark shows \"Item location unavailable\" for it, Spark doesn't know either. If Spark has an aisle, type it in." }) : null,
+      !code ? planChips(it) : null,
+      onMap || !code ? null : el('span', { cls: 'note bad', text: !validCode(code) ? `Check this aisle: the reader couldn't make out the ? part.` : `${code} isn't on this map. If it was misread, fix it; if the map is missing it, add it.` }),
       !onMap && code && validCode(code) ? el('button', { cls: 'btn small', text: `Add ${code} to the map`, on: { click: () => quickAddAisle(it) } }) : null,
       onMap && it.read ? el('span', { cls: 'note', text: `Printed ${it.read.replace('read as ', '')}; taken as ${code}.` }) : null,
-      it.check ? el('span', { cls: 'note bad', text: `Check this one: the ${it.check}.` }) : null));
+      it.check && code ? el('span', { cls: 'note bad', text: `Check this one: the ${it.check}.` }) : null));
   }
   fix.append(el('p', { cls: 'note', text: `${o.readSecs ? `Read in ${o.readSecs} seconds. ` : ''}Check the aisles the reader picked up. A red box means that aisle isn't on this map.` }), rows,
     el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Add an item', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1, ...(r ? { added: Date.now() } : {}) }); if (r) o.stale = true; logEvent('add'); renderPanel(); } } }),
@@ -3363,7 +3426,7 @@ function panelShop() {
     el('p', { cls: 'note', text: 'Routes end at a door. Checkout is on the way out, so it counts in the walk.' }));
   out.push(opts);
   if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
-  if (!r) out.push(el('div', { cls: 'ctabar' }, el('span', { cls: 'note', text: `${o.items.length} item${o.items.length === 1 ? '' : 's'}${unsure ? `, ${unsure} to check first` : ', all on the map'}` }),
+  if (!r) out.push(el('div', { cls: 'ctabar' }, el('span', { cls: 'note', text: `${o.items.length} item${o.items.length === 1 ? '' : 's'}${unsure ? `, ${unsure} to check first` : nol ? '' : ', all on the map'}${nol ? `, ${nol} with no location` : ''}` }),
     el('button', { cls: 'btn go big wide', text: 'Find the route', on: { click: () => findRoute() } })));
   out.push(pastOrdersBox(state.store.id));
   return out;
@@ -4732,6 +4795,7 @@ function pageHelp() {
       step('', 'From order to route', 'On the Shop tab, pick the store, choose your order screenshots and tap Find the route. The map draws the walk and the list shows the stops in order.', 'clip-shop', 'Reading an order and following the route'),
       el('ul', {},
         li(b('Got it '), 'checks off the item shown in the bar at the top, one at a time in route order, the way Spark asks for them. Tap any stop in the list to check it off out of order, and the undo arrow takes back the last one. When everything is checked off, Done takes you back to the store screen.'),
+        li(b('No location '), "Sometimes Spark doesn't know where an item is and shows Item location unavailable. The app says so instead of guessing, and lets you pick for each one: Leave for the end (the way Spark does it), Look along the way (it shows first as a heads-up, sits on the bar as Watching for while you shop, and comes back at the end if it didn't turn up), or Best guess on the map (tap where you think it is and it's routed like any other stop). If you know the aisle, type it in instead."),
         li(b('Split screen with Spark '), "works at any size. In a thin strip the bar is the whole app; tap the map pin to swap the item row for a small map of where it is. The shelf is gold with a tick at each section, a 1 at the end section 1 is counted from and the section count at the other end, and the red dot shows the item's section. It's a quick check that the sections match the store. The ✕ goes back to the plain bar, and the app remembers which one you like."),
         li(b('Mark where A32 is '), "An even aisle is normally the back of the odd one before it (A32 behind A31). A wall has no back, so a wall like a meat department can be an even aisle of its own. If an even aisle's items were somewhere else entirely, tap More, then Mark where A32 is, and tap the end of its real shelf. Every order after that uses it."),
         li(b('Not here? '), "If an item wasn't where the app put it, tap More on its stop, then Not here?, then tap where you found it. The app remembers that spot for that aisle and section in this store and uses it next time.", helpVideo('clip-nothere', 'Fixing an item that was somewhere else: More, Not here?, then tap the spot')),
@@ -4816,7 +4880,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.6';
+const APP_VERSION = '2.1.7';
 loadSettings();
 state.order = blankOrder();
 {
