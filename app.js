@@ -1288,7 +1288,8 @@ function render() {
     g.setLineDash([]);
   }
   const zsel = st === 'sections' && String(state.sel.block || '').startsWith('zone:') && zoneStrips().find(z => 'zone:' + z.code === state.sel.block);
-  const blk = st === 'sections' && (state.marks.blocks.find(b => b.id === state.sel.block) || (zsel ? { r: zsel.r } : null));
+  const zspots = zsel ? zoneSpots(zsel.code) : [];
+  const blk = st === 'sections' && (state.marks.blocks.find(b => b.id === state.sel.block) || (zsel ? (zspots.length > 1 ? { r: zsel.r, shelves: Object.fromEntries(zspots.map((sp, k) => [k, sp.box])) } : { r: zsel.r }) : null));
   const br = blk && (blk.r || blockRect(blk));
   if (br) {
     g.strokeStyle = '#d29922'; g.fillStyle = 'rgba(210,153,34,.14)';
@@ -1408,8 +1409,58 @@ function isShelf(x, y) {
   const i = (y * mapPix.w + x) * 4, r = mapPix.d[i], gg = mapPix.d[i + 1], b = mapPix.d[i + 2], v = (r + gg + b) / 3;
   return v >= 205 && v <= 236 && Math.max(r, gg, b) - Math.min(r, gg, b) < 12;
 }
-// a distance along painted spots, from the section 1 end, as a position on the map (spans: each spot's near and far edge)
-const alongAt = (spans, t) => { for (const [a0, a1] of spans) { const len = Math.abs(a1 - a0); if (t <= len) return a0 + Math.sign(a1 - a0) * t; t -= len; } return spans[spans.length - 1][1]; };
+// A display painted as separate spots: groups of squares that touch (corners too). One strip is one spot.
+function zoneSpots(code) {
+  const set = state.marks.zones.cells[code], cz = state.marks.zones.cell, left = new Set(set || []), out = [];
+  for (const k0 of [...left]) {
+    if (!left.has(k0)) continue;
+    const cells = [], todo = [k0]; left.delete(k0);
+    while (todo.length) { const k = todo.pop(), [i, j] = k.split(',').map(Number); cells.push([i, j]);
+      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) { const n = (i + di) + ',' + (j + dj); if (left.has(n)) { left.delete(n); todo.push(n); } } }
+    const is = cells.map(c => c[0]), js = cells.map(c => c[1]);
+    out.push({ cells, box: [Math.min(...is) * cz, Math.min(...js) * cz, (Math.max(...is) + 1) * cz, (Math.max(...js) + 1) * cz], cx: (Math.min(...is) + Math.max(...is) + 1) * cz / 2, cy: (Math.min(...js) + Math.max(...js) + 1) * cz / 2 });
+  }
+  return out;
+}
+// The way section numbers run through a display's paint, from the section 1 end: a strip from end to end, or separate
+// spots one after another (along the Dairy coolers, round the corner and down the meat wall), each spot along its own
+// length. Only painted squares count, so the gaps between spots hold no sections.
+function zonePath(code, start, H) {
+  const cz = state.marks.zones.cell, spots = zoneSpots(code);
+  if (!spots.length) return null;
+  const seg = (sp, h, fromLow) => {             // one spot: along its length, from one end
+    const ax = h ? 0 : 1, idx = [...new Set(sp.cells.map(c => c[ax]))].sort((x, y) => x - y), lo = idx[0] * cz, hi = (idx[idx.length - 1] + 1) * cz;
+    const cross = sp.cells.reduce((a, c) => a + (c[1 - ax] + 0.5) * cz, 0) / sp.cells.length;
+    const a = fromLow ? lo : hi, b = fromLow ? hi : lo, pt = u => h ? [u, cross] : [cross, u];
+    return { h, a, b, len: idx.length * cz, box: sp.box, from: pt(a), to: pt(b), cells: sp.cells.map(c => [(c[0] + 0.5) * cz, (c[1] + 0.5) * cz]) };
+  };
+  const rev = start === 'right' || start === 'bottom';
+  if (spots.length === 1) { const p = [seg(spots[0], H, !rev)]; return { segs: p, len: p[0].len }; }
+  // the first spot: the one furthest toward the section 1 end, and of a tie (a row of coolers along a wall) the one
+  // furthest from the spot at the other end
+  const key = sp => H ? sp.cx : sp.cy, sign = rev ? -1 : 1;
+  const best = Math.min(...spots.map(sp => sign * key(sp))), far = spots.reduce((b, sp) => sign * key(sp) > sign * key(b) ? sp : b);
+  const dist = (p, q) => Math.hypot(p.cx - q.cx, p.cy - q.cy);
+  let cur = spots.filter(sp => sign * key(sp) <= best + cz).reduce((b, sp) => dist(sp, far) > dist(b, far) ? sp : b);
+  const order = [cur], left = new Set(spots); left.delete(cur);
+  while (left.size) { let nb = null; for (const sp of left) if (!nb || dist(cur, sp) < dist(cur, nb)) nb = sp; order.push(nb); left.delete(nb); cur = nb; }
+  const segs = order.map((sp, k) => {
+    const w = sp.box[2] - sp.box[0], h0 = sp.box[3] - sp.box[1], h = w === h0 ? H : w > h0;
+    const ref = order[k + 1] || order[k - 1], toward = h ? (ref.cx - sp.cx) : (ref.cy - sp.cy);
+    const fromLow = order[k + 1] ? toward > 0 : toward < 0;   // run toward the next spot (the last one away from the one before)
+    return seg(sp, h, fromLow);
+  });
+  return { segs, len: segs.reduce((a, s0) => a + s0.len, 0) };
+}
+// a distance along that path, from the section 1 end, as a point on a painted square
+function pathAt(path, t) {
+  let k = 0;
+  while (k < path.segs.length - 1 && t > path.segs[k].len) { t -= path.segs[k].len; k++; }
+  const sg = path.segs[k], u = sg.a + Math.sign(sg.b - sg.a || 1) * Math.min(t, sg.len), cz = state.marks.zones.cell;
+  const along = c => sg.h ? c[0] : c[1], near = sg.cells.filter(c => Math.abs(along(c) - u) <= cz * 0.75), use = near.length ? near : sg.cells;
+  const cross = use.reduce((a, c) => a + (sg.h ? c[1] : c[0]), 0) / use.length;
+  return sg.h ? [u, cross] : [cross, u];
+}
 const shelfEnd = (r, st) => ({ left: [r[0], (r[1] + r[3]) / 2], right: [r[2], (r[1] + r[3]) / 2], top: [(r[0] + r[2]) / 2, r[1]], bottom: [(r[0] + r[2]) / 2, r[3]] })[st];
 function blockRect(b) {
   if (!state.map) return null;
@@ -2565,23 +2616,16 @@ function placeItems(items) {
         }
         else if (zs && zst && !isNaN(n)) {
           const cz = m.zones.cell, H = zst === 'left' || zst === 'right', cells = [...m.zones.cells[zk]].map(k => k.split(',').map(Number)).map(([i, j]) => [(i + 0.5) * cz, (j + 0.5) * cz]);
-          const along = c => H ? c[0] : c[1];
-          // Painted as separate spots (a few squares by each cooler) or as one strip: the sections are laid out over the
-          // painted squares only, in order from the section 1 end, and the gaps between spots don't count
-          const idx = [...new Set([...m.zones.cells[zk]].map(k => +k.split(',')[H ? 0 : 1]))].sort((x, y) => x - y), runs = [];
-          for (const v of idx) { const r0 = runs[runs.length - 1]; if (r0 && v === r0[1] + 1) r0[1] = v; else runs.push([v, v]); }
-          const rev = zst === 'right' || zst === 'bottom', spans = (rev ? runs.slice().reverse() : runs).map(([s0, e0]) => rev ? [(e0 + 1) * cz, s0 * cz] : [s0 * cz, (e0 + 1) * cz]);
-          const L = idx.length * cz;
+          // Painted as one strip or as separate spots (a few squares by each cooler): the sections run over the painted
+          // squares only, from the section 1 end, spot after spot, and the gaps between spots don't count
+          const path = zonePath(zk, zst, H), L = path.len;
           const last = own ? 1 : Math.max(n, maxDisp[p] || 0, ...Object.keys((m.secSeen || {})).filter(k => pre(k) === p).map(num).filter(x => !isNaN(x)));
           const elsewhere = k => !own && m.zones.cells[p + k] && m.zones.cells[p + k].size;     // painted on its own: not in this row
           let before = 0, total = 0;
           for (let k = 1; k <= last; k++) { if (elsewhere(k)) continue; total += cntOf(k); if (k < (own ? 1 : n)) before += cntOf(k); }
           const w = Math.min(secPx, L / Math.max(total, 1)), t = Math.min(L - w / 2, (before + sec - 0.5) * w);
-          geo = { r: zs.r, H, start: zst, set: true, w, from: before, cnt: cntOf(n), area: zk, ...(runs.length > 1 ? { spans, plen: L } : {}) };
-          const a = alongAt(spans, t);
-          const near = cells.filter(c => Math.abs(along(c) - a) <= cz * 0.75), use = near.length ? near : [cells.reduce((best, c) => Math.abs(along(c) - a) < Math.abs(along(best) - a) ? c : best)];
-          const cross = use.reduce((sum, c) => sum + (H ? c[1] : c[0]), 0) / use.length;
-          pt = H ? [a, cross] : [cross, a];
+          geo = { r: zs.r, H, start: zst, set: true, w, from: before, cnt: cntOf(n), area: zk, ...(path.segs.length > 1 ? { path, plen: L } : {}) };
+          pt = pathAt(path, t);
         }
         else {
           const cells = [...m.zones.cells[zk]].map(k => k.split(',').map(Number)), cz = m.zones.cell;
@@ -3210,24 +3254,26 @@ function drawGlimpse(c, st, p) {
     const a = scr(geo.r[0], geo.r[1]), z = scr(geo.r[2], geo.r[3]);
     g.fillStyle = 'rgba(210,153,34,.22)'; g.strokeStyle = '#b7791f'; g.lineWidth = 2;
     // painted as separate spots: each spot on its own, not the gaps between them
-    const boxes = geo.spans ? geo.spans.map(([s0, s1]) => { const lo = Math.min(s0, s1), hi = Math.max(s0, s1); return geo.H ? [scr(lo, geo.r[1]), scr(hi, geo.r[3])] : [scr(geo.r[0], lo), scr(geo.r[2], hi)]; }) : [[a, z]];
+    const boxes = geo.path ? geo.path.segs.map(sg => [scr(sg.box[0], sg.box[1]), scr(sg.box[2], sg.box[3])]) : [[a, z]];
     for (const [p0, p1] of boxes) { g.fillRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); g.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); }
     if (geo.start && geo.w > 0 && geo.cnt > 0) {
       const Hh = geo.H, len = Hh ? geo.r[2] - geo.r[0] : geo.r[3] - geo.r[1], rev = geo.start === 'right' || geo.start === 'bottom';
-      const at = t => { const u = geo.spans ? null : rev ? len - t : t, v = geo.spans ? alongAt(geo.spans, t) : null;
-        return Hh ? [u == null ? v : geo.r[0] + u, (geo.r[1] + geo.r[3]) / 2] : [(geo.r[0] + geo.r[2]) / 2, u == null ? v : geo.r[1] + u]; };
-      const half = Math.max(5, (Hh ? z.y - a.y : z.x - a.x) / 2 + 3);
+      const at = t => { if (geo.path) return pathAt(geo.path, t); const u = rev ? len - t : t; return Hh ? [geo.r[0] + u, (geo.r[1] + geo.r[3]) / 2] : [(geo.r[0] + geo.r[2]) / 2, geo.r[1] + u]; };
+      // the spot a distance falls in decides which way its tick runs (a row of coolers along a wall, then down the next wall)
+      const segAt = t => { if (!geo.path) return { h: Hh, box: geo.r }; let k = 0; while (k < geo.path.segs.length - 1 && t > geo.path.segs[k].len) { t -= geo.path.segs[k].len; k++; } return geo.path.segs[k]; };
       g.strokeStyle = 'rgba(120,80,10,.85)'; g.lineWidth = 1.5;
       for (let k = 0; k <= geo.cnt; k++) {
         const t = (geo.from + k) * geo.w; if (t > (geo.plen || len) + 0.5) break;
-        const q = scr(...at(t)); g.beginPath();
-        if (Hh) { g.moveTo(q.x, q.y - half); g.lineTo(q.x, q.y + half); } else { g.moveTo(q.x - half, q.y); g.lineTo(q.x + half, q.y); }
+        const q = scr(...at(t)), sg = segAt(t), b0 = scr(sg.box[0], sg.box[1]), b1 = scr(sg.box[2], sg.box[3]), half = Math.max(5, (sg.h ? b1.y - b0.y : b1.x - b0.x) / 2 + 3);
+        g.beginPath();
+        if (sg.h) { g.moveTo(q.x, q.y - half); g.lineTo(q.x, q.y + half); } else { g.moveTo(q.x - half, q.y); g.lineTo(q.x + half, q.y); }
         g.stroke();
       }
-      const e = shelfEnd(geo.r, geo.start), q1 = scr(e[0], e[1]), off = { left: [-12, 0], right: [12, 0], top: [0, -12], bottom: [0, 12] }[geo.start];
-      badge({ x: q1.x + off[0], y: q1.y + off[1] }, '1', geo.set ? '#b7791f' : '#8c959f');
-      const far = scr(...at(Math.min(geo.plen || len, (geo.from + geo.cnt) * geo.w))), fo = [-off[0], -off[1]];
-      badge({ x: far.x + fo[0], y: far.y + fo[1] }, String(geo.cnt), 'rgba(255,255,255,.95)', '#7a4b00', true);
+      // a 1 just past where section 1 is, and the count just past the far end
+      const ends = (t0, t1) => { const p0 = scr(...at(t0)), p1 = scr(...at(t1)), dx = p0.x - p1.x, dy = p0.y - p1.y, d0 = Math.hypot(dx, dy) || 1; return { x: p0.x + dx / d0 * 14, y: p0.y + dy / d0 * 14 }; };
+      const L0 = geo.plen || len, tEnd = Math.min(L0, (geo.from + geo.cnt) * geo.w), step = Math.min(L0 / 4, geo.w * 2) || 1;
+      badge(geo.path ? ends(0, Math.min(L0, step)) : (() => { const e = shelfEnd(geo.r, geo.start), q1 = scr(e[0], e[1]), off = { left: [-12, 0], right: [12, 0], top: [0, -12], bottom: [0, 12] }[geo.start]; return { x: q1.x + off[0], y: q1.y + off[1] }; })(), '1', geo.set ? '#b7791f' : '#8c959f');
+      badge(ends(tEnd, Math.max(0, tEnd - step)), String(geo.cnt), 'rgba(255,255,255,.95)', '#7a4b00', true);
     }
   }
   if (route) {                                       // the other stops as dots, the next item marked with its section
@@ -4264,7 +4310,7 @@ function panelSections() {
     : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
   const set = (a, v) => { pushUndo(); const was = a.start; a.start = v; afterChange(); if (!was) goTo(nextOpen(a) || a); };
   if (cur) {
-    const what = cur.kind === 'zone' ? `painted strip running ${cur.axis === 'h' ? 'left to right' : 'up and down'}. Which end is ${cur.code}1?`
+    const what = cur.kind === 'zone' ? `painted ${zoneSpots(cur.code).length > 1 ? 'spots running' : 'strip running'} ${cur.axis === 'h' ? 'left to right' : 'up and down'}. Which end is ${isNaN(num(cur.code)) ? cur.code + '1' : 'section 1'}?`
       : `${cur.n} shel${cur.n === 1 ? 'f' : 'ves'} running ${cur.axis === 'h' ? 'left to right' : cur.axis === 'v' ? 'up and down' : 'at an angle'}. Which end is section 1?`;
     const turn = () => {
       pushUndo();
@@ -4944,7 +4990,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.13';
+const APP_VERSION = '2.1.14';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4970,5 +5016,5 @@ if (swOn) {
 }
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
