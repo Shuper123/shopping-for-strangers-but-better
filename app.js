@@ -3040,16 +3040,24 @@ function reviewPage(head) {
 // what a customer bought, so they're left out unless the driver ticks the box; aisle codes and sections always go.
 // GitHub takes the file as an attachment on an issue, where the text is prefilled.
 const ISSUES_URL = 'https://github.com/Shuper123/shopping-for-strangers-but-better/issues/new';
+const REPORT_EMAIL = 'ShopBetter.ForStrangers@gmail.com';
 function reportName() { const d = new Date(), z = v => String(v).padStart(2, '0'); return `shop-better-report-${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}.json`; }
+// The map file is the slow part, so it's fetched once when the report page opens; the rest is put together on the tap,
+// so the share sheet still opens (phones only allow that right after a tap).
+async function reportMap() {
+  try { if (!state.store.id) await saveStore(); return JSON.parse((await mapFileFor(state.store.id)).json); }
+  catch (e) { return { error: String(e && e.message || e), ...(state.map ? serialize(false) : {}) }; }
+}
 async function buildReport() {
+  const o = state.order, R = o.report || {};
+  return { ...reportData(), map: await (R.mapP || (R.mapP = reportMap())) };
+}
+function reportData() {
   const o = state.order, R = o.report || {}, names = !!R.names;
   const swaps = names ? [] : o.items.filter(it => it.name && it.name.length > 2).map(it => [it.name, it.code || 'item']).sort((a, b) => b[0].length - a[0].length);
   const strip = s => { for (const [a, b] of swaps) s = s.split(a).join(b); return s; };
   const scrub = v => Array.isArray(v) ? v.map(scrub) : v && typeof v === 'object'
     ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'img').map(([k, x]) => [k, k === 'name' && !names ? '' : scrub(x)])) : typeof v === 'string' ? strip(v) : v;
-  let map;
-  try { if (!state.store.id) await saveStore(); map = JSON.parse((await mapFileFor(state.store.id)).json); }
-  catch (e) { map = { error: String(e && e.message || e), ...(state.map ? serialize(false) : {}) }; }
   const placed = state.map ? placeItems(o.items).map(q => ({ id: q.it.id, code: q.code, sec: q.it.sec, x: q.x == null ? null : Math.round(q.x), y: q.y == null ? null : Math.round(q.y), how: q.how || '', why: q.why || '' })) : [];
   const r = o.result;
   return {
@@ -3060,10 +3068,14 @@ async function buildReport() {
     flags: scrub(o.flags || {}), pins: o.pins || {}, options: { start: o.start, end: o.end, cold: !!o.cold },
     items: scrub(o.items), done: o.done, order: scrub(o.log || null), placed,
     route: r ? { stops: r.stops.map(st => st.items.map(p => p.it.id)), start: r.startName, end: r.endName, total: Math.round(r.total), app: isFinite(r.app) ? Math.round(r.app) : null } : null,
-    map,
   };
 }
-function issueText(data, file) {
+function reportTitle() {
+  const o = state.order, R = o.report || {}, first = (R.what || '').split('\n')[0].trim(), n = reviewIds().length;
+  const cut = first.length > 70 ? first.slice(0, 70).replace(/\s+\S*$/, '') + '…' : first;     // at a word, not mid-word
+  return `Report: ${cut || (n ? `${n} item${n === 1 ? '' : 's'} marked for review` : 'an order')}`;
+}
+function issueText(data, file, email = false) {
   const o = state.order, R = o.report || {}, names = !!R.names, clip = (s, n) => (s || '').length > n ? s.slice(0, n) + '…' : (s || '');
   const what = Object.fromEntries(REVIEW_WHAT);
   const flagLines = Object.entries(o.flags || {}).map(([id, f]) => {
@@ -3071,10 +3083,11 @@ function issueText(data, file) {
     return `- ${names && it.name ? clip(it.name, 60) + ', ' : ''}${f.code || it.code || '?'} section ${f.sec}${f.stop ? ` (stop ${f.stop} of ${f.of}` : ' (not on the route'}${placedBy(f) ? ', ' + placedBy(f) : ''})` +
       `${f.what ? `: ${what[f.what]}` : ''}${f.note ? `. "${clip(names ? f.note : data.flags[id] && data.flags[id].note, 300)}"` : ''}${(f.fixed || []).length ? `. Fixed in the app: ${f.fixed.join('; ')}` : ''}`;
   });
-  return [`**What happened**`, clip(data.what, 1500) || '(not filled in)', '', `**What would make it better**`, clip(data.better, 1500) || '(not filled in)', '',
-    ...(flagLines.length ? ['**Items marked for review**', ...flagLines, ''] : []),
-    '**Details**', `Shop Better ${APP_VERSION} · ${data.store.kind === 'sams' ? "Sam's Club" : 'Walmart'} map${data.store.name ? ` "${clip(data.store.name, 60)}"` : ''} · ${o.items.length} items${data.route ? ` · ${data.route.stops.length} stops` : ''} · cold last ${o.cold ? 'on' : 'off'} · ${data.device.window.join('x')} window`, '',
-    `**Report file:** please attach \`${file}\` (saved from the app) by dragging it into this box or tapping "Paste, drop, or click to add files".`].join('\n');
+  const h = t => email ? t + ':' : `**${t}**`;
+  return [h('What happened'), clip(data.what, 1500) || '(not filled in)', '', h('What would make it better'), clip(data.better, 1500) || '(not filled in)', '',
+    ...(flagLines.length ? [h('Items marked for review'), ...flagLines, ''] : []),
+    h('Details'), `Shop Better ${APP_VERSION} · ${data.store.kind === 'sams' ? "Sam's Club" : 'Walmart'} map${data.store.name ? ` "${clip(data.store.name, 60)}"` : ''} · ${o.items.length} items${data.route ? ` · ${data.route.stops.length} stops` : ''} · cold last ${o.cold ? 'on' : 'off'} · ${data.device.window.join('x')} window`, '',
+    email ? `Report file: ${file} (attached)` : `**Report file:** please attach \`${file}\` (saved from the app) by dragging it into this box or tapping "Paste, drop, or click to add files". The GitHub phone app can't attach files: open this page in a browser, or email the file to ${REPORT_EMAIL}.`].join('\n');
 }
 async function shareJson(json, file, title) {
   for (const type of ['application/json', 'text/plain']) {
@@ -3090,36 +3103,59 @@ async function shareJson(json, file, title) {
 }
 function reportPage(head) {
   const o = state.order, R = o.report = o.report || { what: '', better: '', names: false, file: reportName() };
-  const area = (k, label, ph) => { const t = el('textarea', { rows: 4, placeholder: ph, 'aria-label': label }); t.value = R[k] || ''; t.addEventListener('input', () => { R[k] = t.value.slice(0, 4000); }); return el('label', { cls: 'sl' }, label, t); };
-  const box = el('input', { type: 'checkbox' }); box.checked = !!R.names; box.addEventListener('change', () => { R.names = box.checked; });
-  const status = el('p', { cls: 'note', text: R.saved ? `Saved as ${R.file}.` : '' });
+  if (!R.mapP) R.mapP = reportMap();                     // ready by the time Send is tapped
+  const issueUrl = () => `${ISSUES_URL}?title=${encodeURIComponent(reportTitle())}&body=${encodeURIComponent(issueText(reportData(), R.file))}`;
+  const gh = el('a', { cls: 'btn alt', text: '2. Open a GitHub issue', target: '_blank', rel: 'noopener' });
+  const sync = () => { gh.href = issueUrl(); };
+  const area = (k, label, ph) => { const t = el('textarea', { rows: 4, placeholder: ph, 'aria-label': label }); t.value = R[k] || ''; t.addEventListener('input', () => { R[k] = t.value.slice(0, 4000); }); t.addEventListener('change', sync); return el('label', { cls: 'sl' }, label, t); };
+  const box = el('input', { type: 'checkbox' }); box.checked = !!R.names; box.addEventListener('change', () => { R.names = box.checked; sync(); });
+  const status = el('p', { cls: 'note', text: R.sent ? R.sent : '' });
+  const say = t => { status.textContent = t; R.sent = t; };
+  const copyAddr = () => { try { navigator.clipboard.writeText(REPORT_EMAIL).catch(() => {}); } catch (e) { /* the address is on screen */ } };
+  // email: the report file and the text, through the phone's share sheet; the address is copied to paste into To
+  const email = async () => {
+    copyAddr();
+    say('Getting the report ready');
+    try {
+      const data = await buildReport(), json = JSON.stringify(data), subject = reportTitle(), body = issueText(data, R.file, true) + '\n\nSent from Shop Better';
+      for (const type of ['application/json', 'text/plain']) {
+        const f = new File([json], type === 'text/plain' ? R.file.replace(/\.json$/, '.txt') : R.file, { type });
+        if (navigator.canShare && navigator.canShare({ files: [f], title: subject, text: body })) {
+          try { await navigator.share({ files: [f], title: subject, text: body }); logEvent('report', { file: R.file, names: !!R.names, how: 'email' }); say(`Sent to your email app. If To was empty, paste ${REPORT_EMAIL} (it's copied).`); return; }
+          catch (e) { if (e && e.name === 'AbortError') { say(''); return; } }
+        }
+      }
+      // no share sheet with files here (a computer): save the file and open a new email to attach it to
+      downloadBlob(new Blob([json], { type: 'application/json' }), R.file);
+      location.href = `mailto:${REPORT_EMAIL}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body.replace('(attached)', '(attach it from your downloads)'))}`;
+      logEvent('report', { file: R.file, names: !!R.names, how: 'mailto' });
+      say(`The report file is in your downloads. Attach it to the email that opened, to ${REPORT_EMAIL}.`);
+    } catch (e) { say('Could not make the report: ' + (e && e.message || e)); }
+  };
   const save = async () => {
-    status.textContent = 'Putting the report together';
+    say('Getting the report ready');
     try {
-      const data = await buildReport(); R.file = R.file || reportName();
+      const data = await buildReport();
       const ok = await shareJson(JSON.stringify(data), R.file, 'Shop Better report');
-      if (ok) { R.saved = true; logEvent('report', { file: R.file, names: !!R.names }); }
-      status.textContent = ok ? `Saved as ${R.file}. Next, open the GitHub issue and attach it.` : '';
-    } catch (e) { status.textContent = 'Could not make the report: ' + (e && e.message || e); }
+      if (ok) { logEvent('report', { file: R.file, names: !!R.names, how: 'github' }); say(`Saved as ${R.file}. Next, open the GitHub issue and attach it.`); } else say('');
+    } catch (e) { say('Could not make the report: ' + (e && e.message || e)); }
   };
-  const issue = async () => {
-    const w = window.open('about:blank', '_blank');            // opened right away so the phone doesn't block it
-    try {
-      const data = await buildReport(), title = `Report: ${(R.what || '').split('\n')[0].slice(0, 70) || (reviewIds().length ? `${reviewIds().length} item${reviewIds().length === 1 ? '' : 's'} marked for review` : 'an order')}`;
-      const url = `${ISSUES_URL}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(issueText(data, R.file))}`;
-      if (w) w.location.href = url; else location.href = url;
-    } catch (e) { if (w) w.close(); flash('Could not open GitHub'); }
-  };
+  sync();
   return [head,
     el('div', { cls: 'card' }, el('h3', { text: 'Send a report' }),
       el('p', { text: 'Describe what went wrong or what would make the app better. The report file carries this order and your map so the problem can be found and fixed.' }),
       area('what', 'What happened?', 'Like: GR2 items were sent to the GR1 area up front, but GR2 is by the coolers.'),
       area('better', 'What would make it better?', 'Like: let me paint GR2 on its own.'),
       el('label', { cls: 'checkrow' }, box, el('span', {}, el('b', { text: 'Include item names and photos' }), el('span', { cls: 'note', text: ' They show what the customer bought. Aisles and sections are always included.' }))),
-      el('div', { cls: 'row wrap' }, el('button', { cls: 'btn go', text: '1. Save the report file', on: { click: save } }),
-        el('button', { cls: 'btn alt', text: '2. Open a GitHub issue', on: { click: issue } })),
+      el('h4', { text: 'By email, no account needed' }),
+      el('button', { cls: 'btn go', text: 'Email the report', on: { click: email } }),
+      el('p', { cls: 'note' }, 'Opens your email app with the report attached and your words filled in. Send it to ',
+        el('button', { cls: 'linkbtn', text: REPORT_EMAIL, title: 'Copy the address', on: { click: () => { copyAddr(); flash('Address copied'); } } }), " (tap to copy; it's copied for you too). Only the app maker sees it."),
+      el('h4', { text: 'Or on GitHub, if you have an account' }),
+      el('div', { cls: 'row wrap' }, el('button', { cls: 'btn alt', text: '1. Save the report file', on: { click: save } }), gh),
+      el('p', { cls: 'note', text: "Issues on GitHub are public. The GitHub phone app can't attach files; if the link opens there, post the issue and email the file, or open github.com in your browser instead." }),
       status,
-      el('p', { cls: 'note', text: "GitHub needs a free account, and issues there are public. The file holds the map, this order's aisles and sections, the routes the app planned, when each item was checked off, your notes, and your phone's screen size and browser. It names the store, but nothing about you: no account, no GPS." })),
+      el('p', { cls: 'note', text: "The file holds the map, this order's aisles and sections, the routes the app planned, when each item was checked off, your notes, and your phone's screen size and browser. It names the store, but nothing about you: no account, no GPS." })),
     el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Back to the review', on: { click: () => { o.reviewing = true; renderPanel(); } } }))];
 }
 // The next-stop bar. In split screen beside Spark it is often all that shows (a sliver), so it carries everything
@@ -4817,7 +4853,7 @@ function pageHelp() {
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
         li(b('Save for the end '), "is for an item you can't get right now: someone has to bring it down, or it's behind a pallet. Tap ⋯ in the bar (or More on its stop), then Save for the end. It becomes the last stop and the rest is planned again from where you are. Do first does the opposite for a stop."),
         li(b('Mark for review '), "is for an item the app got wrong: the wrong spot, or a route that sent you back and forth. Tap ⋯, then Mark for review, and keep shopping; the route doesn't change. When you tap Done, each marked item comes up with what the app did, a place to say what was wrong, and fixes for the map: which end of the aisle is section 1, painting a display on its own, or tapping where it really was."),
-        li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, save the report file, and open a GitHub issue with your words already in it; attach the file there. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
+        li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed. If you have a GitHub account you can open an issue instead; the GitHub phone app can't attach files, so use a browser for that or email the file. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
         li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
@@ -4895,7 +4931,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.9';
+const APP_VERSION = '2.1.10';
 loadSettings();
 state.order = blankOrder();
 {
