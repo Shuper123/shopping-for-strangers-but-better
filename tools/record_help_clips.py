@@ -116,14 +116,19 @@ with sync_playwright() as p:
     if want('clip-displays'):
         def prep(pg):
             editor(pg, 'displays')
-            pg.evaluate("() => { const m = window.__sfs.state.marks; m.zones.cells = {}; m.lines = {}; m.zones.cells.PR = new Set(); window.__sfs.state.sel.zone = 'PR'; window.__sfs.renderAll(); }")
+            pg.evaluate("() => { const m = window.__sfs.state.marks; m.zones.cells = {}; m.lines = {}; window.__sfs.state.sel.zone = 'GR1'; window.__sfs.renderAll(); }")
         b, ctx, pg, vdir = session(p, 'clip-displays', prep)
-        pg.evaluate("() => window.__sfs.centerOn(420, 1380, 0.75)"); pg.wait_for_timeout(500)
-        cap(pg, 'Items listed as PR1, PR2... sit on produce tables. Paint where they are.', 1500)
-        click(pg, pg.get_by_role('button', name='Paint', exact=True), 900)
-        for y in (1340, 1420):
-            drag(pg, screen(pg, xy=(225, y)), screen(pg, xy=(615, y)), 400)
-        pg.wait_for_timeout(1200)
+        pg.evaluate("() => window.__sfs.centerOn(1000, 680, 0.16)"); pg.wait_for_timeout(500)
+        cap(pg, 'GR1 and GR2 are different places. Pick GR1 and paint where it stands.', 1500)
+        click(pg, pg.locator('#panel .chip', has_text='GR1').first, 700)   # picking a code turns on painting
+        for y in (1000, 1040):
+            drag(pg, screen(pg, xy=(1100, y)), screen(pg, xy=(1700, y)), 300)
+        pg.wait_for_timeout(700)
+        cap(pg, 'Then pick GR2 and paint its spot, here by the dairy coolers.', 1200)
+        click(pg, pg.locator('#panel .chip', has_text='GR2').first, 600)
+        for y in (250, 290):
+            drag(pg, screen(pg, xy=(230, y)), screen(pg, xy=(1000, y)), 300)
+        pg.wait_for_timeout(1400)
         finish(b, ctx, pg, vdir, 'clip-displays')
     if want('clip-shop'):
         def prep(pg):

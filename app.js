@@ -24,7 +24,7 @@ const state = {
   undo: [],
   view: { s: 1, tx: 0, ty: 0, auto: true },
   mode: 'pan',
-  sel: { code: null, place: null, zone: 'GR', block: null },
+  sel: { code: null, place: null, zone: 'GR1', block: null },
   showDots: true,
   saving: { busy: false, again: false, last: 0, err: '' },
   staleAssets: [],               // map pictures a rebuild replaced, deleted after the next save
@@ -55,7 +55,10 @@ const secOf = c => parseInt(String(c).split('-')[1], 10);
 const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const zoneColor = z => { const f = ZONES.find(x => x[0] === z); if (f) return f[2]; let h = 0; for (const ch of z) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return EXTRA_COLORS[h % EXTRA_COLORS.length]; };
+// A kind's color (GR blue); a numbered display gets a shade of it, so GR1 and GR2 are told apart but still read as GR
+const shade = (hex, f) => { const v = parseInt(hex.slice(1), 16); return '#' + [v >> 16, (v >> 8) & 255, v & 255].map(c => Math.round(f < 0 ? c * (1 + f) : c + (255 - c) * f)).map(c => c.toString(16).padStart(2, '0')).join(''); };
+const kindColor = k => { const f = ZONES.find(x => x[0] === k); if (f) return f[2]; let h = 0; for (const ch of k) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return EXTRA_COLORS[h % EXTRA_COLORS.length]; };
+const zoneColor = z => { const n = num(z); return isNaN(n) ? kindColor(z) : shade(kindColor(pre(z)), [0, -0.42, 0.38, -0.62, 0.58][(Math.max(1, n) - 1) % 5]); };
 const slug = s => (s || 'store').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'store';
 function loadScript(src) {
   return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.append(s); });
@@ -1900,7 +1903,28 @@ const fixCode = raw => {
   return t;
 };
 // Is this aisle on the map: the label itself, or for an even number the back of the shelf before it
-// The painted area a display code goes to: its own (GR2) if you painted one, else its kind's (GR)
+// Display codes: a kind and a number (GR1, GR2). Each number is its own place in the store, so each is painted on its
+// own. A kind seen with one number is taken to have the next as well (BK1 means there's a BK2), so every kind offers
+// at least 1 and 2, and more only when your paint, an order or a learned section count shows a higher number.
+function displayKinds() {
+  const m = state.marks, ks = new Set(ZONES.map(x => x[0]));
+  for (const k of [...Object.keys(m.zones.cells), ...Object.keys(m.lines)]) if (pre(k)) ks.add(pre(k));
+  return [...ks];
+}
+function displayPalette() {
+  const m = state.marks, kinds = displayKinds(), top = Object.fromEntries(kinds.map(k => [k, 2]));
+  const seen = [...Object.keys(m.zones.cells), ...Object.keys(m.lines), ...Object.keys(m.secSeen || {}), ...(state.order && state.order.items || []).map(it => fixCode(it.code))];
+  for (const c of seen) { const k = pre(c || ''), n = num(c || ''); if (k in top && n >= 1 && n <= 20 && validCode(c)) top[k] = Math.max(top[k], n); }
+  const out = [];
+  for (const k of kinds) {
+    const info = ZONES.find(x => x[0] === k), name = info ? info[1].toLowerCase() : '';
+    if ((m.zones.cells[k] && m.zones.cells[k].size) || (m.lines[k] && m.lines[k].length) || state.sel.zone === k) out.push({ code: k, kind: k, name, any: true });   // one area for a whole row of the kind (or an older map)
+    for (let n = 1; n <= top[k]; n++) out.push({ code: k + n, kind: k, name });
+  }
+  return out;
+}
+const isDisplayKind = k => displayKinds().includes(k);
+// The painted area a display code goes to: its own (GR2) if you painted one, else its kind's (GR) on an older map
 function zoneKey(code) {
   const c = state.marks.zones.cells, own = c[code], kind = c[pre(code)];
   return own && own.size ? code : kind && kind.size ? pre(code) : null;
@@ -2492,7 +2516,7 @@ function placeItems(items) {
         if (n % 2 === 0) { const nx = byCode.get(p + (n + 1)); if (nx) box = [Math.min(r[0], nx[0]), Math.min(r[1], nx[1]), Math.max(r[2], nx[2]), Math.max(r[3], nx[3])]; }
         pt = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
       } else if (zoneKey(code)) {                                 // a pallet or display area you painted
-        // A display painted on its own (GR2 by the coolers) has its area to itself; others share their kind's (GR)
+        // A display painted on its own (GR2 by the coolers) has its area to itself; on an older map others share their kind's (GR)
         const zk = zoneKey(code), own = zk !== p, line = m.lines[zk];
         const zs = strips[zk], zst = m.zoneStart && m.zoneStart[zk];
         // Displays in a row run in number order from the end you set, each as many sections long as orders have shown
@@ -2523,7 +2547,8 @@ function placeItems(items) {
         }
       } else {
         const lab = codeOf(shelfCode) || codeOf(code);
-        if (lab) pt = [lab.x, lab.y]; else why = `${code} isn't on this map`;
+        if (lab) pt = [lab.x, lab.y];
+        else why = isDisplayKind(p) ? `${code} isn't painted yet. In Maps, Displays, pick ${code} and paint where it stands` : `${code} isn't on this map`;
       }
     }
     const cell = pt ? snapCell(G, pt[0], pt[1]) : -1;
@@ -3667,7 +3692,7 @@ function sectionAsks() {
   const label = cs => cs.length === 1 ? cs[0] : `${cs[0]} to ${cs[cs.length - 1]}`;
   const shelves = m.blocks.filter(b => groupLen(b) >= min).map(b => ({ kind: 'shelf', id: b.id, b, axis: b.axis === 'h' || b.axis === 'v' ? b.axis : null, name: label(b.codes), n: b.codes.length,
     get start() { return b.start; }, set start(v) { b.start = v; } }));
-  const zones = zoneStrips(pitch).map(zs => ({ kind: 'zone', id: 'zone:' + zs.code, code: zs.code, axis: zs.axis, r: zs.r, name: `${zs.code} displays`,
+  const zones = zoneStrips(pitch).map(zs => ({ kind: 'zone', id: 'zone:' + zs.code, code: zs.code, axis: zs.axis, r: zs.r, name: isNaN(num(zs.code)) ? `${zs.code} displays` : zs.code,
     get start() { return (m.zoneStart || {})[zs.code] || null; },
     set start(v) { m.zoneStart = { ...(m.zoneStart || {}) }; if (v) m.zoneStart[zs.code] = v; else delete m.zoneStart[zs.code]; } }));
   return [...shelves, ...zones];
@@ -3854,22 +3879,24 @@ function panelSections() {
 }
 
 function panelDisplays() {
-  const m = state.marks, z = m.zones, codes = [...new Set([...ZONES.map(x => x[0]), ...Object.keys(z.cells), ...Object.keys(m.lines)])];
+  const m = state.marks, z = m.zones, pal = displayPalette();
   const painted = Object.values(z.cells).filter(s => s.size).length;
+  if (!pal.some(x => x.code === state.sel.zone)) state.sel.zone = (pal.find(x => !x.any) || pal[0]).code;
   const out = [deckHead('Display zones', 'optional', 'setup'),
-    el('p', { text: 'Some items are not in an aisle. Spark lists them under display codes like GR1 (grocery displays) or FT2 (front of store): pallets and end displays that move around. Pick a code, then paint roughly where those displays sit. Paint a row of them as a strip and the next step asks which end is number 1.' })];
-  out.push(el('div', { cls: 'chips scroll' }, ...codes.map(c => {
-    const info = ZONES.find(x => x[0] === c), n = (z.cells[c] && z.cells[c].size) || 0;
+    el('p', { text: 'Items on pallets and end displays are listed as codes like GR1 or FT2. Each number is its own place: GR1 and GR2 can be on opposite sides of the store. Pick one and paint roughly where it stands. Paint a row as a strip and the next step asks which end is section 1.' })];
+  out.push(el('div', { cls: 'chips pal' }, ...pal.map(x => {
+    const c = x.code, n = (z.cells[c] && z.cells[c].size) || 0;
     return el('button', { cls: 'chip', 'aria-pressed': String(state.sel.zone === c), on: { click: () => { state.sel.zone = c; if (state.mode === 'pan') setMode('paint'); else { renderPanel(); renderHint(); } } } },
-      el('span', { cls: 'sw', style: `background:${zoneColor(c)}` }), `${c}${info ? ' ' + info[1].toLowerCase() : ''}`, n ? el('span', { cls: 'tag', text: String(n) }) : null);
+      el('span', { cls: 'sw', style: `background:${zoneColor(c)}` }), x.any ? `${c}, any not painted on its own` : `${c}${x.name && num(c) === 1 ? ' ' + x.name : ''}`, n ? el('span', { cls: 'tag', text: String(n) }) : null);
   })));
   const tool = (mode, text) => el('button', { cls: 'btn small' + (state.mode === mode ? ' on' : ' alt'), text, on: { click: () => setMode(state.mode === mode ? 'pan' : mode) } });
   out.push(el('div', { cls: 'row' }, tool('paint', 'Paint'), tool('erase', 'Erase'), state.mode !== 'pan' ? el('button', { cls: 'btn alt small', text: 'Move the map', on: { click: () => setMode('pan') } }) : null));
-  const other = el('input', { type: 'text', placeholder: 'MW or GR2', 'aria-label': 'Other display code, a kind like MW or one display like GR2', autocapitalize: 'characters', maxlength: 5, size: 7 });
+  const other = el('input', { type: 'text', placeholder: 'MW1 or PR', 'aria-label': 'Another display code like MW1, or a whole kind like PR', autocapitalize: 'characters', maxlength: 5, size: 7 });
   const line = m.lines[state.sel.zone] || [];
-  out.push(el('p', { cls: 'note', text: 'One display that stands somewhere else from the rest of its kind, like GR2 by the coolers: open More, add it by its full code (GR2) and paint just that one. Its items go there; the other GR displays stay where GR is painted.' }));
-  out.push(more('More: other codes, one display on its own, number line, grid size',
-    el('div', { cls: 'row' }, other, el('button', { cls: 'btn alt small', text: 'Add a code', on: { click: () => { const v = other.value.trim().toUpperCase(); if (!/^[A-Z]{2,3}\d{0,2}$/.test(v)) { flash('Use a kind, like MW, or one display, like GR2'); return; } z.cells[v] = z.cells[v] || new Set(); state.sel.zone = v; renderPanel(); } } })),
+  out.push(el('p', { cls: 'note', text: 'Paint only the ones your store has. Every kind shows 1 and 2, since a kind with a 1 usually has a 2; a higher number, like GR3, appears once an order shows it. Items on a display you haven\'t painted show under Not on the route.' }));
+  out.push(more('More: other codes, number line, grid size',
+    el('div', { cls: 'row' }, other, el('button', { cls: 'btn alt small', text: 'Add a code', on: { click: () => { let v = other.value.trim().toUpperCase(); if (!/^[A-Z]{2,3}\d{0,2}$/.test(v)) { flash('Use a display code, like MW1, or a kind, like PR'); return; } z.cells[v] = z.cells[v] || new Set(); state.sel.zone = v; renderPanel(); } } })),
+    el('p', { cls: 'note', text: 'A whole row of one kind, like produce tables PR1 to PR6 side by side: add the kind alone (PR), paint the row, and tap a number line from display 1. Any PR not painted on its own goes there.' }),
     el('p', { cls: 'note', text: `Number line for ${state.sel.zone}: ${line.length ? line.length + ' points, starting at display 1' : 'none. If these displays run in a row, tap them in number order.'}` }),
     el('div', { cls: 'row' }, tool('line', 'Number line'),
       line.length ? el('button', { cls: 'btn alt small', text: 'Remove last point', on: { click: () => { pushUndo(); line.pop(); afterChange(); } } }) : null,
@@ -4339,7 +4366,7 @@ function pageHelp() {
         el('dt', { text: 'Aisle' }), el('dd', { text: 'One side of a shelf, the way Spark lists it: A13 is one side, A14 the other.' }),
         el('dt', { text: 'Section' }), el('dd', { text: 'A stretch of shelf about 4 feet long. Spark gives each item one: Aisle A13, Section 22.' }),
         el('dt', { text: 'Section 1 end' }), el('dd', { text: "Which end of a shelf the sections count from. You tap it once per shelf when making the map." }),
-        el('dt', { text: 'Display code' }), el('dd', { text: 'Items on pallets and end displays are listed as codes like GR1 or FT2 instead of an aisle. You paint where those sit.' }),
+        el('dt', { text: 'Display code' }), el('dd', { text: 'Items on pallets and end displays are listed as codes like GR1 or FT2 instead of an aisle. Each number is its own place, so you paint GR1 and GR2 separately.' }),
         el('dt', { text: 'Stop' }), el('dd', { text: 'A spot on the route. Items at the same spot share a stop, and the bar at the top shows them one at a time.' }),
         el('dt', { text: 'Door' }), el('dd', { text: 'An entrance you mark on the map. Routes start at one and end at one, so checkout is counted on the way out.' }))),
 
@@ -4370,7 +4397,7 @@ function pageHelp() {
         helpVideo('clip-unlabeled', 'Naming a shelf the app outlined in red because it had no label')),
       step(3, 'Even aisles', ['The map only shows odd aisle numbers, so the app assumes each even aisle is the other side of the shelf before it: A14 is the back of A13. That is right for most aisles. It asks only about the ones where it might be wrong: a shelf along an outside wall (it has no back side) and the AC cooler stations. The odd shelf in question is outlined in gold.', "Answer On the back, Its own shelf, or No D2 if that aisle doesn't exist. For Its own shelf, drag a box over where the aisle really is, then tap which end is section 1. Why it matters: if the app guesses wrong, every item in that aisle sends you to the wrong side of the store.", "If some other even aisle turns out to be somewhere else, open Another even aisle is somewhere else at the bottom of the step, type it and draw it."], 'clip-backs', 'Checking even aisles: one is on the back, one is a shelf of its own drawn with a box'),
       step(4, 'Doors', 'Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
-      step(5, 'Displays', ["Some items aren't in an aisle. Spark lists them under display codes like GR1 or FT2: pallets and end displays that move around. Pick a code and paint roughly where those displays sit. If they stand in a row, paint the row as a strip; the next step asks which end is number 1, and each item goes to its own section along it.", 'If one display stands apart from the rest of its kind, like GR2 next to the AC coolers while the other GR displays are up front, open More, add it by its full code (GR2) and paint just that one. Its items go there, and the rest of GR stays where GR is painted.', 'This step is optional, but without it those items show under Not on the route.'], 'clip-displays', 'Painting a display zone'),
+      step(5, 'Displays', ["Some items aren't in an aisle. Spark lists them under display codes like GR1 or FT2: pallets and end displays. Each number is its own place in the store. GR1 can be up front while GR2 is next to the AC coolers, so each one has its own color to paint.", 'Pick a code and paint roughly where it stands. If it runs in a row, paint the row as a strip; the next step asks which end is section 1, and each item goes to its own section along it.', 'Every kind shows 1 and 2, because a kind with a 1 usually has a 2. Paint only the ones your store has. If an order shows a higher number, like GR3, it appears in the list too.', 'This step is optional, but an item whose display isn\'t painted shows under Not on the route.'], 'clip-displays', 'Painting GR1 and GR2 in their own spots'),
       el('div', { id: 'help-sections' }),
       step(6, 'Sections', ["The map shows where each shelf is but not which end its sections count from. The app outlines one shelf at a time; tap the end where section 1 is and it moves to the next. Tiny fixtures are skipped: their items just go to the middle.", "Not sure which end? Look up any item from that shelf in the Walmart app. Its section number and map pin show which end the low numbers are. In a hurry? Answer the rest sets every left-right shelf, or every up-down one, in one tap.", "How many sections a shelf has is estimated from its length, about 4 feet each, and raised when an order shows a higher section. If you've counted them in the store, enter the count under Sections in these aisles."], 'clip-sections', 'Answering which end of each shelf is section 1'),
       step(7, 'Finish', 'Check the list. Anything still open has a Fix button. Then tap Shop with this map, and share the map file somewhere safe as a backup.')),
@@ -4479,7 +4506,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.3';
+const APP_VERSION = '2.1.4';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4496,5 +4523,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { zoneKey, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { zoneKey, displayPalette, zoneColor, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
