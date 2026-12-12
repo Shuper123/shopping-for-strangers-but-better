@@ -525,3 +525,6 @@ details[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
 .chips.plan .plus{align-self:center;color:var(--mute);font-weight:700;padding:0 2px}
 .card h4{margin:16px 0 6px;font-size:15px;font-weight:800}
 .updatebar{position:fixed;left:50%;top:calc(env(safe-area-inset-top,0px) + 10px);transform:translateX(-50%);z-index:60;padding:10px 16px;border-radius:999px;border:0;background:#137a52;color:#fff;font:700 15px system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.3);cursor:pointer;white-space:nowrap}
+.checkrow2{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0;border-top:1px solid var(--line)}
+.checkrow2 .hours{display:flex;align-items:center;gap:6px;font-size:14px}
+.checkrow2 input[type=time]{font:inherit;font-size:15px;padding:4px 6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}

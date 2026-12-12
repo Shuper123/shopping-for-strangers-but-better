@@ -31,7 +31,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { kind: '', codes: [], review: [], doors: [], checkouts: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {}, fill: blankFill() };
+  return { kind: '', codes: [], review: [], doors: [], checkouts: [], checkHours: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {}, fill: blankFill() };
 }
 
 // ---------- small helpers ----------
@@ -1275,6 +1275,10 @@ function render() {
     for (let j = Math.max(0, Math.floor(a.y / cell)); j * cell <= Math.min(state.map.h, b.y); j++) { g.moveTo(Math.max(0, a.x), j * cell); g.lineTo(Math.min(state.map.w, b.x), j * cell); }
     g.stroke();
   }
+  if (st === 'doors' && !isSams() && state.marks.checkouts.length) {
+    g.fillStyle = 'rgba(31,111,235,.10)'; g.strokeStyle = '#1f6feb'; g.lineWidth = 3 / v.s;
+    state.marks.checkouts.forEach(co => { g.fillRect(co[0], co[1], co[2] - co[0], co[3] - co[1]); g.strokeRect(co[0], co[1], co[2] - co[0], co[3] - co[1]); });
+  }
   const boxes = gesture && gesture.box ? [gesture.box.r] : [];
   if (boxes.length) {
     g.fillStyle = 'rgba(232,37,26,.12)'; g.strokeStyle = '#e8251a'; g.lineWidth = 3 / v.s; g.setLineDash([10 / v.s, 6 / v.s]);
@@ -1331,6 +1335,7 @@ function render() {
     g.strokeStyle = '#fff'; g.lineWidth = small ? 1.5 : 2; g.stroke();
     g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, q.x, q.y + 0.5);
   };
+  if (st === 'doors' && !isSams() && state.marks.checkouts.length) { const names = checkNames(); state.marks.checkouts.forEach((co, k) => badge(toScreen((co[0] + co[2]) / 2, co[1]), names[k].replace(' self-checkout', '') + ' self-checkout', '#1f6feb')); }
   if (route) {
     if (route.startPt) { const q = toScreen(route.startPt[0], route.startPt[1]); q.y -= 28; badge(q, 'Start', '#137a52'); }
     if (route.endPt) { const q = toScreen(route.endPt[0], route.endPt[1]); q.y -= route.startPt && route.endPt[0] === route.startPt[0] && route.endPt[1] === route.startPt[1] ? 52 : 28; badge(q, 'End', '#137a52'); }   // above the door icon, or above Start
@@ -1623,7 +1628,7 @@ cv.addEventListener('pointerdown', e => {
     gesture = { type: 'one', sx: p.x, sy: p.y, lx: p.x, ly: p.y, t: performance.now(), moved: false };
     if (state.mode === 'paint' || state.mode === 'erase') { pushUndo(); gesture.paint = true; paintAt(toMap(p.x, p.y)); }
     if (state.mode === 'fill') { pushUndo(); gesture.fill = true; fillAt(toMap(p.x, p.y)); }
-    if (state.mode === 'shelfbox') { pushUndo(); const m = toMap(p.x, p.y); gesture.box = { a: m, r: [m.x, m.y, m.x, m.y] }; }
+    if (state.mode === 'shelfbox' || state.mode === 'checkbox') { pushUndo(); const m = toMap(p.x, p.y); gesture.box = { a: m, r: [m.x, m.y, m.x, m.y] }; }
   } else if (pts.size === 2) {
     const [a, b] = [...pts.values()];
     if (gesture && gesture.box) gesture.box = null;
@@ -1674,7 +1679,10 @@ const endPointer = e => {
           gesture.box = null; setMode('pan'); afterChange();
           if (quick) askEnd(nb, c, () => { state.sel.quick = null; const o = state.order; if (o.result) o.stale = true; scheduleSave(); flash(`${c} is on the map now`); renderAll(); });
           else if (backs) askEnd(nb, c, () => { state.sel.back = nextBack(c); state.sel.shownBack = null; renderPanel(); draw(); });
-        } else { state.marks.checkouts.push(r.map(v => Math.round(v))); afterChange(); }
+        } else if (state.mode === 'checkbox') {
+          const m = state.marks; m.checkouts.push(r.map(v => Math.round(v))); m.checkHours = [...m.checkouts.slice(0, -1).map((_, k) => (m.checkHours || [])[k] || { always: true }), { always: true }];
+          gesture.box = null; setMode('pan'); afterChange();
+        }
       }
       else state.undo.pop();
     } else if (gesture.paint) afterChange();
@@ -1813,6 +1821,7 @@ function renderHint() {
   let msg = '';
   if (state.mode === 'place' && state.sel.place) msg = isSams() && !SAMS_RE.test(state.sel.place) ? `Tap where aisle ${state.sel.place} is` : `Tap where ${state.sel.place}'s label is`;
   else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
+  else if (state.mode === 'checkbox') msg = 'Drag a box over one self-checkout area';
   else if (state.mode === 'fix') msg = state.sel.fixKind === 'aisle' && isSams() ? `Tap where aisle ${state.sel.addCode} is on the map. Its items go there.` : state.sel.fixKind === 'aisle' ? `Tap where ${state.sel.addCode}'s label would be, at the end of its shelf${state.sel.addFor !== state.sel.addCode ? ` (${state.sel.addFor} is its back)` : ''}` : 'Tap the spot on the map where you found it';
   else if (state.mode === 'here') msg = 'Tap where you are now. The rest of the route is planned from there.';
   else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
@@ -2433,7 +2442,7 @@ function showLog(L) {
   if (latest && latest.order) for (const ids of latest.order) for (const id of ids) if (byId[id] && !seen.has(id)) row(byId[id], 0);
   for (const it of L.items) if (!seen.has(it.id)) row(it, 0);
   const evText = x => ({ read: `Read ${x.n} items${x.update ? ` (update, ${x.added || 0} new)` : ''}${x.secs ? ` in ${x.secs} s` : ''}`, route: `Route${x.from === 'here' ? ' from where you were' : ''}: ${x.stops} stops, about ${x.feet ? x.feet.toLocaleString() : '?'} ft`,
-    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off', later: `Saved for the end: ${x.what}`, review: `Marked for review${x.what ? ': ' + x.what : ''}`, unreview: 'Unmarked for review', reviewnote: 'Review note', reviewed: 'Reviewed', plan: `${x.what}: ${({ end: 'left for the end', watch: 'look along the way', nowatch: 'stopped looking along the way', guess: 'best guess on the map' })[x.to] || x.to}`, notfound: `Couldn't find ${x.what || 'an item'}`, report: `Report saved${x.file ? ': ' + x.file : ''}` })[x.e] || x.e;
+    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off', later: `Saved for the end: ${x.what}`, review: `Marked for review${x.what ? ': ' + x.what : ''}`, unreview: 'Unmarked for review', reviewnote: 'Review note', reviewed: 'Reviewed', checkout: x.what, plan: `${x.what}: ${({ end: 'left for the end', watch: 'look along the way', nowatch: 'stopped looking along the way', guess: 'best guess on the map' })[x.to] || x.to}`, notfound: `Couldn't find ${x.what || 'an item'}`, report: `Report saved${x.file ? ': ' + x.file : ''}` })[x.e] || x.e;
   body.classList.add('big');
   body.replaceChildren(el('h3', { text: `${L.store.name || 'Order'} · ${fmtDate(L.started)}, ${clock(L.started)}` }),
     ...lines.map(t => el('p', { text: t })),
@@ -2897,8 +2906,11 @@ async function findRoute({ from = null } = {}) {
     else if (cameIn >= 0) ends = [doorEnd(cameIn)];
     else if (from || o.end === 'any') ends = m.doors.map((p, k) => doorEnd(k));   // any door: whichever makes the walk shortest
     else ends = [{ pt: null, name: '', kind: 'back' }];
-    const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length;
-    const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1]))];
+    // the self-checkouts open when you'll get there: the walk goes last stop, an open checkout, then the door
+    const when = checkoutTime(), openK = usesChecks() ? openChecks(when) : [];
+    const checks = openK.map(k => { const r0 = m.checkouts[k]; return { k, pt: [(r0[0] + r0[2]) / 2, (r0[1] + r0[3]) / 2] }; });
+    const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length, C0 = X0;
+    const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1])), ...checks.map(x => snapCell(G, x.pt[0], x.pt[1]))];
     const D = cells.map(() => new Float64Array(cells.length));
     for (let i = 0; i < cells.length; i++) {
       o.busy = `Measuring walking distances (${i + 1} of ${cells.length})`; renderBusy(); if (i % 3 === 0) await tick();
@@ -2909,13 +2921,29 @@ async function findRoute({ from = null } = {}) {
     o.busy = 'Finding the shortest order'; renderBusy(); await tick();
     const exitOf = () => ({ cost: 0, door: -1 });   // every end is a door now, so there is no walk after it
     const rank = stops.map(stopRank), ranked = rank.some(r => r !== rank[0]);
+    const usable = checks.map((c, j) => C0 + j).filter(ci => cells[ci] >= 0);
     const solve = rk => {
       let best = null;
       if (!n) return { seq: [], total: 0, si: 0, ei: null, exit: { cost: 0, door: -1 } };
-      for (let si = 0; si < starts.length; si++) for (let k = 0; k < ends.length; k++) {
-        const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, s = S0 + si, e = ei == null ? s : ei;
-        const r = bestOrder(D, n, s, e, rk), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
-        if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex };
+      for (let si = 0; si < starts.length; si++) {
+        const s = S0 + si;
+        if (usable.length) {                           // through a checkout: plan to it, then the shortest way out to an allowed door
+          for (const ci of usable) {
+            const r = bestOrder(D, n, s, ci, rk);
+            for (let k = 0; k < ends.length; k++) {
+              const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : (starts[si].kind === 'door' ? s : null);
+              if (ei == null) continue;
+              const total = r.cost + D[ci][ei];
+              if (!best || total < best.total) best = { ...r, total, si, ei, k, ci, exit: { cost: D[ci][ei], door: -1 } };
+            }
+          }
+          continue;
+        }
+        for (let k = 0; k < ends.length; k++) {
+          const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
+          const r = bestOrder(D, n, s, e, rk), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
+          if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex };
+        }
       }
       return best;
     };
@@ -2925,15 +2953,15 @@ async function findRoute({ from = null } = {}) {
     if (!from && n > 1) {
       const appSeq = []; for (const p of placed) { const k = stops.findIndex(x => x.items.includes(p)); if (k >= 0 && !appSeq.includes(k)) appSeq.push(k); }
       for (let si = 0; si < starts.length; si++) for (const end of ends) {
-        const s = S0 + si, ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
-        let c = D[s][appSeq[0]] + D[appSeq[appSeq.length - 1]][e] + (ei == null ? 0 : exitOf(si, ei).cost);
-        for (let i = 1; i < appSeq.length; i++) c += D[appSeq[i - 1]][appSeq[i]];
-        app = Math.min(app, c);
+        const s = S0 + si, ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei, last = appSeq[appSeq.length - 1];
+        let mid = 0; for (let i = 1; i < appSeq.length; i++) mid += D[appSeq[i - 1]][appSeq[i]];
+        const outs = usable.length ? usable.map(ci => D[last][ci] + D[ci][e]) : [D[last][e] + (ei == null ? 0 : exitOf(si, ei).cost)];
+        app = Math.min(app, D[s][appSeq[0]] + mid + Math.min(...outs));
       }
     }
     o.busy = 'Drawing the route'; renderBusy(); await tick();
-    const st0 = starts[best.si], en = ends[best.k] || ends[0];
-    const seqCells = [cells[S0 + best.si], ...best.seq.map(k => cells[k]), ...(best.ei == null ? (n && st0.kind !== 'here' ? [cells[S0 + best.si]] : []) : [cells[best.ei]]), ...(best.exit.door >= 0 && best.ei != null ? [cells[X0 + best.exit.door]] : [])];
+    const st0 = starts[best.si], en0 = ends[best.k] || ends[0], en = en0.kind === 'back' && best.ci != null ? st0 : en0;   // through a checkout, "back" is out the door you came in
+    const seqCells = [cells[S0 + best.si], ...best.seq.map(k => cells[k]), ...(best.ci != null ? [cells[best.ci]] : []), ...(best.ei == null ? (n && st0.kind !== 'here' ? [cells[S0 + best.si]] : []) : [cells[best.ei]]), ...(best.exit.door >= 0 && best.ei != null ? [cells[X0 + best.exit.door]] : [])];
     const paths = [];
     for (let i = 1; i < seqCells.length; i++) if (seqCells[i - 1] >= 0 && seqCells[i] >= 0) paths.push(walkPath(G, seqCells[i - 1], seqCells[i]));
     const unreachable = best.seq.filter(k => !isFinite(D[S0 + best.si][k]));
@@ -2942,13 +2970,15 @@ async function findRoute({ from = null } = {}) {
       total: best.total, free: free.total, app, paths, unplaced: placed.filter(p => p.cell < 0), unreachable: unreachable.length, from: !!from,
       startPt: st0.kind === 'here' ? null : st0.pt, endPt: en.pt || (st0.kind === 'door' ? st0.pt : null), exitPt: best.exit.door >= 0 ? m.doors[best.exit.door] : null,
       startDoor: st0.kind === 'door' ? st0.k : entered,
+      checkout: best.ci != null ? checks[best.ci - C0].k : null, checkAt: usesChecks() ? when.getTime() : null, checksOpen: usesChecks() ? openK : null,
       check: { D: D.map(r => Array.from(r, v => Math.round(v * 10) / 10)), n, starts: starts.length, ends: realEnds.length, si: best.si, ei: best.ei, seq: best.seq, rank },
     };
     o.busy = ''; o.note = ''; o.open = null; o.stale = false;
     if (o.result.startDoor >= 0) o.cameIn = o.result.startDoor;
     const R = o.result, ft = pxPerFoot();
     logEvent('route', { from: from ? 'here' : 'door', stops: R.stops.length - keep.length, kept: keep.length, feet: Math.round(R.total / ft), spark: isFinite(R.app) ? Math.round(R.app / ft) : 0, best: Math.round(R.free / ft),
-      start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp() });
+      start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp(),
+      ...(usesChecks() ? { checkout: R.checkout, checksOpen: R.checksOpen, checkAt: clock(R.checkAt), closedNow: o.closedChecks || [] } : {}) });
   } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
   renderPanel(); draw();
 }
@@ -3057,6 +3087,31 @@ const planChips = it => el('div', { cls: 'chips plan' },
   el('button', { cls: 'chip', 'aria-pressed': String(!!it.guess), text: it.guess ? 'Best guess: move it' : 'Best guess on the map', on: { click: () => setPlan(it, 'guess') } }),
   el('span', { cls: 'plus', 'aria-hidden': 'true', text: '+' }),
   el('button', { cls: 'chip watch', 'aria-pressed': String(watchOf(it)), text: (watchOf(it) ? '✓ ' : '') + 'Look along the way', on: { click: () => setPlan(it, 'watch') } }));
+// ---------- self-checkout ----------
+// A Spark order is cleared at a self-checkout register, so the walk out goes past an open one before the door. That's
+// worked into the route behind the scenes: it decides which door to start from, the order of the stops and which door
+// to leave by, and the line on the map goes through it, but nothing tells you which checkout to use. Walmart doesn't
+// publish self-checkout hours (store managers open and close lanes, often keeping the ones for Spark and Walmart+ open
+// all day), so each area is Always open or open between two times you set, checked against when you'll get there.
+const toMin = t => { const mm = /^(\d{1,2}):(\d{2})$/.exec(t || ''); return mm ? +mm[1] * 60 + +mm[2] : null; };
+function checkOpenAt(k, when) {
+  const h = (state.marks.checkHours || [])[k] || { always: true };
+  if (h.always) return true;
+  const a = toMin(h.open), b = toMin(h.close), t = when.getHours() * 60 + when.getMinutes();
+  if (a == null || b == null || a === b) return true;
+  return a < b ? t >= a && t < b : t >= a || t < b;           // hours that run past midnight
+}
+const checkNames = () => sideNames(state.marks.checkouts.map(r => [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]), 'self-checkout');
+// when you'll reach checkout: now, plus the items still to get at your usual pace (45 s an item until there's a record)
+function checkoutTime() {
+  const o = state.order, st = storeStats[state.store.id], per = st && st.per ? st.per : 45, left = o.items.filter(it => !o.done[it.id]).length;
+  return new Date(Date.now() + left * per * 1000);
+}
+function openChecks(when) {
+  const closed = state.order.closedChecks || [];
+  return state.marks.checkouts.map((_, k) => k).filter(k => !closed.includes(k) && checkOpenAt(k, when));
+}
+const usesChecks = () => !isSams() && state.marks.checkouts.length > 0;
 function markStop(st, on) {
   const o = state.order, t = Date.now();
   for (const p of st.items) { if (on) o.done[p.it.id] = t; else delete o.done[p.it.id]; }
@@ -3657,7 +3712,13 @@ function panelShop() {
       chip(o.end === 'any', 'Any door', () => { o.end = 'any'; changed(); }),
       ...m.doors.map((_, k) => chip(o.end === 'door:' + k, doorNames[k], () => { o.end = 'door:' + k; changed(); }))) : null,
     m.doors.length > 1 && o.start === 'auto' && o.end === 'any' ? el('p', { cls: 'note', text: 'Best door in, any door out: the route picks both, whichever makes the walk shortest.' }) : null,
-    el('p', { cls: 'note', text: 'Routes end at a door. Checkout is on the way out, so it counts in the walk.' }));
+    el('p', { cls: 'note', text: 'Routes end at a door. Checkout is on the way out, so it counts in the walk.' }),
+    ...(usesChecks() ? (() => { const names = checkNames(), when = checkoutTime(), closed = o.closedChecks || [];
+      return [el('h3', { text: 'Self-checkout closed right now' }),
+        el('div', { cls: 'chips' }, ...m.checkouts.map((_, k) => { const byHours = !checkOpenAt(k, when);
+          return el('button', { cls: 'chip', 'aria-pressed': String(byHours || closed.includes(k)), disabled: byHours ? true : undefined, text: names[k] + (byHours ? ' (by its hours)' : ''),
+            on: { click: () => { o.closedChecks = closed.includes(k) ? closed.filter(j => j !== k) : [...closed, k]; logEvent('checkout', { what: `${names[k]} ${closed.includes(k) ? 'open again' : 'closed right now'}` }); changed(); } } }); })),
+        el('p', { cls: 'note', text: `Checked for about ${clock(when.getTime())}, when you'll reach checkout. Tap one that's closed today and the route plans around it.` })]; })() : []));
   out.push(opts);
   if (o.note) out.push(el('p', { cls: 'note bad', text: o.note }));
   if (!r) out.push(el('div', { cls: 'ctabar' }, el('span', { cls: 'note', text: `${o.items.length} item${o.items.length === 1 ? '' : 's'}${unsure ? `, ${unsure} to check first` : nol ? '' : ', all on the map'}${nol ? `, ${nol} with no location` : ''}` }),
@@ -3975,6 +4036,19 @@ function panelDoors() {
   if (n) out.push(el('div', { cls: 'chips' }, ...m.doors.map(([x, y], i) => el('button', { cls: 'chip', text: `Door ${i + 1}`, on: { click: () => centerOn(x, y, Math.max(state.view.s, 0.6)) } }))));
   else out.push(el('p', { cls: 'note bad', text: 'No doors yet. The door icons along the store front are the entrances.' }));
   if (state.mode !== 'door') out.push(el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Mark doors', on: { click: () => setMode('door') } })));
+  if (!isSams()) {
+    const names = checkNames(), H = m.checkHours || [];
+    const setH = (k, h) => { pushUndo(); m.checkHours = m.checkouts.map((_, j) => j === k ? h : H[j] || { always: true }); afterChange(); };
+    out.push(el('h4', { text: 'Self-checkout (optional)' }),
+      el('p', { cls: 'note', text: "Box each self-checkout area. The route then plans the walk out past an open one and picks the doors to suit, without telling you which to use. If an area closes early or late, give its hours; they're checked against when you'll reach checkout." }),
+      ...m.checkouts.map((r0, k) => { const h = H[k] || { always: true }, t = (key, val) => el('input', { type: 'time', value: val, 'aria-label': `${names[k]} ${key === 'open' ? 'opens' : 'closes'}`, on: { change: e => setH(k, { always: false, open: key === 'open' ? e.target.value : h.open || '07:00', close: key === 'close' ? e.target.value : h.close || '22:00' }) } });
+        return el('div', { cls: 'checkrow2' }, el('button', { cls: 'linkbtn', text: names[k], on: { click: () => showRect(r0, 0.6) } }),
+          el('div', { cls: 'chips' }, el('button', { cls: 'chip', 'aria-pressed': String(!!h.always), text: 'Always open', on: { click: () => setH(k, { always: true }) } }),
+            el('button', { cls: 'chip', 'aria-pressed': String(!h.always), text: 'Set hours', on: { click: () => { if (h.always) setH(k, { always: false, open: '07:00', close: '22:00' }); } } })),
+          h.always ? null : el('span', { cls: 'hours' }, t('open', h.open), ' to ', t('close', h.close)),
+          el('button', { cls: 'linkbtn', text: 'Remove', on: { click: () => { pushUndo(); m.checkouts.splice(k, 1); m.checkHours = H.filter((_, j) => j !== k); afterChange(); } } })); }),
+      el('div', { cls: 'row' }, el('button', { cls: 'btn alt small' + (state.mode === 'checkbox' ? ' on' : ''), text: state.mode === 'checkbox' ? 'Drag a box on the map' : m.checkouts.length ? 'Box another area' : 'Box a self-checkout area', on: { click: () => setMode(state.mode === 'checkbox' ? 'pan' : 'checkbox') } })));
+  }
   out.push(deckFoot(null, { label: n ? 'Looks good, next' : 'Next' }));
   return out;
 }
@@ -4618,6 +4692,7 @@ function serialize(withImage) {
     map: { asset: state.map.asset || null, w: state.map.bw || state.map.w, h: state.map.bh || state.map.h, clean: 1, built: state.map.built || Date.now() },
     codes: m.codes.map(r => [r.c, Math.round(r.x * 10) / 10, Math.round(r.y * 10) / 10, r.st]),
     review: m.review, doors: m.doors, fixes: m.fixes || {},
+    ...(m.checkouts.length ? { checkouts: m.checkouts, checkHours: m.checkouts.map((_, k) => (m.checkHours || [])[k] || { always: true }) } : {}),
     blocks: m.blocks.map(b => ({ id: b.id, prefix: b.prefix, codes: b.codes, axis: b.axis, start: b.start, ...(b.shelves ? { shelves: b.shelves } : {}) })),
     blocksV: m.blocksV || 1, blocksSig: m.blocksSig || '', turn: m.turn || {}, shelfFix: m.shelfFix || {},
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
@@ -4635,6 +4710,7 @@ function deserialize(d) {
     codes: (d.codes || []).map(([c, x, y, st]) => ({ c: String(c), x: +x, y: +y, st: String(st || 'r') })),
     review: (d.review || []).map(String), doors: (d.doors || []).map(pt2).filter(Boolean),
     checkouts: (Array.isArray(d.checkouts) ? d.checkouts : d.checkout ? [d.checkout] : []).filter(r => Array.isArray(r) && r.length === 4).map(r => r.map(Number)),
+    checkHours: (Array.isArray(d.checkHours) ? d.checkHours : []).map(h => h && !h.always && /^\d{1,2}:\d{2}$/.test(h.open) && /^\d{1,2}:\d{2}$/.test(h.close) ? { always: false, open: h.open, close: h.close } : { always: true }),
     pickup: pt2(d.pickup), fixes: Object.fromEntries(Object.entries(d.fixes || {}).map(([k, p]) => [String(k), pt2(p)]).filter(([, p]) => p)),
     blocks: (d.blocks || []).map(b => ({ id: String(b.id), prefix: String(b.prefix), codes: (b.codes || []).map(String), axis: ['h', 'v', 'x', 'row', 'col'].includes(b.axis) ? b.axis : 'x', start: ['left', 'right', 'top', 'bottom'].includes(b.start) ? b.start : null,
       ...(b.shelves && typeof b.shelves === 'object' ? { shelves: Object.fromEntries(Object.entries(b.shelves).filter(([, r]) => Array.isArray(r) && r.length === 4).map(([k, r]) => [String(k), r.map(Number)])) } : {}) })),
@@ -5038,7 +5114,7 @@ function pageHelp() {
         p("The Dots button by the map hides the dots for a moment, so you can read the labels underneath them.")),
         helpVideo('clip-unlabeled', 'Naming a shelf the app outlined in red because it had no label')),
       step(4, 'Even aisles', ['The map only shows odd aisle numbers, so the app assumes each even aisle is the other side of the shelf before it: A14 is the back of A13. That is right for most aisles. It asks only about the ones where it might be wrong: a shelf along an outside wall (it has no back side) and the AC cooler stations. The odd shelf in question is outlined in gold.', "Answer On the back, Its own shelf, or No D2 if that aisle doesn't exist. For Its own shelf, drag a box over where the aisle really is, then tap which end is section 1. Why it matters: if the app guesses wrong, every item in that aisle sends you to the wrong side of the store.", "If some other even aisle turns out to be somewhere else, open Another even aisle is somewhere else at the bottom of the step, type it and draw it."], 'clip-backs', 'Checking even aisles: one is on the back, one is a shelf of its own drawn with a box'),
-      step(5, 'Doors', 'Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', 'clip-doors', 'Marking two doors'),
+      step(5, 'Doors', ['Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', "Optional, for Walmart maps: box each self-checkout area, and give its hours if it isn't always open. Spark orders are cleared at a self-checkout, so the route plans the walk out past one that's open when you'll get there, and picks the door you start from, the order and the door you leave by to suit. Nothing tells you which checkout to use; the line on the map just goes through it. Walmart doesn't publish these hours, and stores often keep the lanes for Spark and Walmart+ open all day while closing the rest early and late, so set them from what you see."], 'clip-doors', 'Marking two doors'),
       step(6, 'Displays', ["Some items aren't in an aisle. Spark lists them under display codes like GR1 or FT2: pallets and end displays. Each number is its own place in the store. GR1 can be up front while GR2 is next to the AC coolers, so each one has its own color to paint.", 'Pick a code and paint roughly where it stands. If it runs in a row, paint the row as a strip; the next step asks which end is section 1, and each item goes to its own section along it.', 'Every kind shows 1 and 2, because a kind with a 1 usually has a 2. Paint only the ones your store has. If an order shows a higher number, like GR3, it appears in the list too.', 'This step is optional, but an item whose display isn\'t painted shows under Not on the route.'], 'clip-displays', 'Painting GR1 and GR2 in their own spots'),
       el('div', { id: 'help-sections' }),
       step(7, 'Sections', ["The map shows where each shelf is but not which end its sections count from. The app outlines one shelf at a time; tap the end where section 1 is and it moves to the next. Tiny fixtures are skipped: their items just go to the middle.", "Not sure which end? Look up any item from that shelf in the Walmart app. Its section number and map pin show which end the low numbers are. In a hurry? Answer the rest sets every left-right shelf, or every up-down one, in one tap.", "How many sections a shelf has is estimated from its length, about 4 feet each, and raised when an order shows a higher section. If you've counted them in the store, enter the count under Sections in these aisles."], 'clip-sections', 'Answering which end of each shelf is section 1'),
@@ -5075,7 +5151,7 @@ function pageHelp() {
         li(b('Save for the end '), "is for an item you can't get right now: someone has to bring it down, or it's behind a pallet. Tap ⋯ in the bar (or More on its stop), then Save for the end. It becomes the last stop and the rest is planned again from where you are. Do first does the opposite for a stop."),
         li(b('Mark for review '), "is for an item the app got wrong: the wrong spot, or a route that sent you back and forth. Tap ⋯, then Mark for review, and keep shopping; the route doesn't change. When you tap Done, each marked item comes up with what the app did, a place to say what was wrong, and fixes for the map: which end of the aisle is section 1, painting a display on its own, or tapping where it really was."),
         li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed, and only the app maker sees it. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
-        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.'),
+        li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name. If the map has self-checkout areas, Self-checkout closed right now lets you tap one that is closed today, and the route plans around it.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
         li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
       p("The summary shows how much shorter the route is than walking Spark's list in order.")),
@@ -5152,7 +5228,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.2.1';
 loadSettings();
 state.order = blankOrder();
 {
@@ -5178,5 +5254,5 @@ if (swOn) {
 }
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
