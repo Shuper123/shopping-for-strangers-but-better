@@ -1408,6 +1408,8 @@ function isShelf(x, y) {
   const i = (y * mapPix.w + x) * 4, r = mapPix.d[i], gg = mapPix.d[i + 1], b = mapPix.d[i + 2], v = (r + gg + b) / 3;
   return v >= 205 && v <= 236 && Math.max(r, gg, b) - Math.min(r, gg, b) < 12;
 }
+// a distance along painted spots, from the section 1 end, as a position on the map (spans: each spot's near and far edge)
+const alongAt = (spans, t) => { for (const [a0, a1] of spans) { const len = Math.abs(a1 - a0); if (t <= len) return a0 + Math.sign(a1 - a0) * t; t -= len; } return spans[spans.length - 1][1]; };
 const shelfEnd = (r, st) => ({ left: [r[0], (r[1] + r[3]) / 2], right: [r[2], (r[1] + r[3]) / 2], top: [(r[0] + r[2]) / 2, r[1]], bottom: [(r[0] + r[2]) / 2, r[3]] })[st];
 function blockRect(b) {
   if (!state.map) return null;
@@ -2563,14 +2565,20 @@ function placeItems(items) {
         }
         else if (zs && zst && !isNaN(n)) {
           const cz = m.zones.cell, H = zst === 'left' || zst === 'right', cells = [...m.zones.cells[zk]].map(k => k.split(',').map(Number)).map(([i, j]) => [(i + 0.5) * cz, (j + 0.5) * cz]);
-          const along = c => H ? c[0] : c[1], lo = Math.min(...cells.map(along)) - cz / 2, hi = Math.max(...cells.map(along)) + cz / 2, L = hi - lo;
+          const along = c => H ? c[0] : c[1];
+          // Painted as separate spots (a few squares by each cooler) or as one strip: the sections are laid out over the
+          // painted squares only, in order from the section 1 end, and the gaps between spots don't count
+          const idx = [...new Set([...m.zones.cells[zk]].map(k => +k.split(',')[H ? 0 : 1]))].sort((x, y) => x - y), runs = [];
+          for (const v of idx) { const r0 = runs[runs.length - 1]; if (r0 && v === r0[1] + 1) r0[1] = v; else runs.push([v, v]); }
+          const rev = zst === 'right' || zst === 'bottom', spans = (rev ? runs.slice().reverse() : runs).map(([s0, e0]) => rev ? [(e0 + 1) * cz, s0 * cz] : [s0 * cz, (e0 + 1) * cz]);
+          const L = idx.length * cz;
           const last = own ? 1 : Math.max(n, maxDisp[p] || 0, ...Object.keys((m.secSeen || {})).filter(k => pre(k) === p).map(num).filter(x => !isNaN(x)));
           const elsewhere = k => !own && m.zones.cells[p + k] && m.zones.cells[p + k].size;     // painted on its own: not in this row
           let before = 0, total = 0;
           for (let k = 1; k <= last; k++) { if (elsewhere(k)) continue; total += cntOf(k); if (k < (own ? 1 : n)) before += cntOf(k); }
           const w = Math.min(secPx, L / Math.max(total, 1)), t = Math.min(L - w / 2, (before + sec - 0.5) * w);
-          geo = { r: zs.r, H, start: zst, set: true, w, from: before, cnt: cntOf(n), area: zk };
-          const a = zst === 'right' || zst === 'bottom' ? hi - t : lo + t;
+          geo = { r: zs.r, H, start: zst, set: true, w, from: before, cnt: cntOf(n), area: zk, ...(runs.length > 1 ? { spans, plen: L } : {}) };
+          const a = alongAt(spans, t);
           const near = cells.filter(c => Math.abs(along(c) - a) <= cz * 0.75), use = near.length ? near : [cells.reduce((best, c) => Math.abs(along(c) - a) < Math.abs(along(best) - a) ? c : best)];
           const cross = use.reduce((sum, c) => sum + (H ? c[1] : c[0]), 0) / use.length;
           pt = H ? [a, cross] : [cross, a];
@@ -2578,7 +2586,9 @@ function placeItems(items) {
         else {
           const cells = [...m.zones.cells[zk]].map(k => k.split(',').map(Number)), cz = m.zones.cell;
           const cx = cells.reduce((s, c) => s + c[0], 0) / cells.length, cy = cells.reduce((s, c) => s + c[1], 0) / cells.length;
-          pt = [(cx + 0.5) * cz, (cy + 0.5) * cz]; how = 'middle of its area: draw a number line in Displays to place it exactly';
+          const mid = cells.reduce((b, c) => (c[0] - cx) ** 2 + (c[1] - cy) ** 2 < (b[0] - cx) ** 2 + (b[1] - cy) ** 2 ? c : b);   // a painted square, not a gap between spots
+          pt = [(mid[0] + 0.5) * cz, (mid[1] + 0.5) * cz];
+          how = zs ? `middle of its area: in Maps, Sections, say which end of ${zk} is section 1 to place it by section` : 'middle of its area: draw a number line in Displays to place it exactly';
           geo = { r: [Math.min(...cells.map(c => c[0])) * cz, Math.min(...cells.map(c => c[1])) * cz, (Math.max(...cells.map(c => c[0])) + 1) * cz, (Math.max(...cells.map(c => c[1])) + 1) * cz], area: zk };
         }
       } else {
@@ -3199,21 +3209,24 @@ function drawGlimpse(c, st, p) {
   if (geo) {                                         // its shelf or strip in gold, and the sections along it
     const a = scr(geo.r[0], geo.r[1]), z = scr(geo.r[2], geo.r[3]);
     g.fillStyle = 'rgba(210,153,34,.22)'; g.strokeStyle = '#b7791f'; g.lineWidth = 2;
-    g.fillRect(a.x, a.y, z.x - a.x, z.y - a.y); g.strokeRect(a.x, a.y, z.x - a.x, z.y - a.y);
+    // painted as separate spots: each spot on its own, not the gaps between them
+    const boxes = geo.spans ? geo.spans.map(([s0, s1]) => { const lo = Math.min(s0, s1), hi = Math.max(s0, s1); return geo.H ? [scr(lo, geo.r[1]), scr(hi, geo.r[3])] : [scr(geo.r[0], lo), scr(geo.r[2], hi)]; }) : [[a, z]];
+    for (const [p0, p1] of boxes) { g.fillRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); g.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); }
     if (geo.start && geo.w > 0 && geo.cnt > 0) {
       const Hh = geo.H, len = Hh ? geo.r[2] - geo.r[0] : geo.r[3] - geo.r[1], rev = geo.start === 'right' || geo.start === 'bottom';
-      const at = t => { const u = rev ? len - t : t; return Hh ? [geo.r[0] + u, (geo.r[1] + geo.r[3]) / 2] : [(geo.r[0] + geo.r[2]) / 2, geo.r[1] + u]; };
+      const at = t => { const u = geo.spans ? null : rev ? len - t : t, v = geo.spans ? alongAt(geo.spans, t) : null;
+        return Hh ? [u == null ? v : geo.r[0] + u, (geo.r[1] + geo.r[3]) / 2] : [(geo.r[0] + geo.r[2]) / 2, u == null ? v : geo.r[1] + u]; };
       const half = Math.max(5, (Hh ? z.y - a.y : z.x - a.x) / 2 + 3);
       g.strokeStyle = 'rgba(120,80,10,.85)'; g.lineWidth = 1.5;
       for (let k = 0; k <= geo.cnt; k++) {
-        const t = (geo.from + k) * geo.w; if (t > len + 0.5) break;
+        const t = (geo.from + k) * geo.w; if (t > (geo.plen || len) + 0.5) break;
         const q = scr(...at(t)); g.beginPath();
         if (Hh) { g.moveTo(q.x, q.y - half); g.lineTo(q.x, q.y + half); } else { g.moveTo(q.x - half, q.y); g.lineTo(q.x + half, q.y); }
         g.stroke();
       }
       const e = shelfEnd(geo.r, geo.start), q1 = scr(e[0], e[1]), off = { left: [-12, 0], right: [12, 0], top: [0, -12], bottom: [0, 12] }[geo.start];
       badge({ x: q1.x + off[0], y: q1.y + off[1] }, '1', geo.set ? '#b7791f' : '#8c959f');
-      const far = scr(...at(Math.min(len, (geo.from + geo.cnt) * geo.w))), fo = [-off[0], -off[1]];
+      const far = scr(...at(Math.min(geo.plen || len, (geo.from + geo.cnt) * geo.w))), fo = [-off[0], -off[1]];
       badge({ x: far.x + fo[0], y: far.y + fo[1] }, String(geo.cnt), 'rgba(255,255,255,.95)', '#7a4b00', true);
     }
   }
@@ -4931,7 +4944,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.12';
+const APP_VERSION = '2.1.13';
 loadSettings();
 state.order = blankOrder();
 {
