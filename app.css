@@ -300,6 +300,8 @@ details summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;alig
 .chips.scroll{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
 .chips.scroll::-webkit-scrollbar{display:none}
 .chips.scroll .chip{flex:none}
+.chips.scroll,.chips.pal{flex-shrink:0}
+.chips.pal .chip{min-height:36px;padding-top:4px;padding-bottom:4px}
 .thumbs{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none}
 .thumbs img{height:76px;aspect-ratio:9/20;object-fit:cover;border-radius:6px;border:1px solid var(--line);flex:none}
 .thumbs .bad{outline:3px solid var(--red)}
