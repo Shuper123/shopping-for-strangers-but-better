@@ -1805,7 +1805,7 @@ async function readOrder(files, { merge = false } = {}) {
       if (!items.length) { o.note = "No items found in those screenshots. Check that they show the item list with each item's aisle and section."; }
       else {
         const added = mergeItems(items);
-        logEvent('read', { n: items.length, secs, update: true, added: added.length, names: added.map(it => it.name).slice(0, 20) });
+        logRead({ n: items.length, secs, update: true, added: added.length, names: added.map(it => it.name).slice(0, 20) });
         flash(added.length ? `${added.length} new item${added.length === 1 ? '' : 's'} added` : 'No new items: everything in those screenshots is already on the list');
         if (added.length && o.result) { o.stale = false; reroute(); return; }
       }
@@ -1813,7 +1813,7 @@ async function readOrder(files, { merge = false } = {}) {
       if (o.items.length) logEnd('replaced');
       o.items = items; o.done = {}; o.pins = {}; o.open = null; o.result = null; o.stale = false; o.cameIn = -1; o.reading = null; o.readSecs = secs;
       o.note = items.length ? '' : "No items found. Check that the screenshots show the item list with each item's aisle and section.";
-      if (items.length) { logStart('screenshots'); logEvent('read', { n: items.length, secs }); } else saveOrder();
+      if (items.length) { logStart('screenshots'); logRead({ n: items.length, secs }); } else saveOrder();
     }
   } catch (e) { o.reading = null; if (merge) o.result = prev; o.note = 'Could not read those screenshots.'; }
   finally { try { await Promise.all([ocrB, ocrF].map(w => w.setParameters({ tessedit_pageseg_mode: '11' }))); } catch (e) { /* the map reader sets it again */ } }
@@ -2148,7 +2148,33 @@ let logTimer = 0;
 const logKey = id => 'log:' + id;
 function logStart(src) {
   const t = Date.now();
-  state.order.log = { v: 1, id: newId(), store: { id: state.store.id || '', name: state.store.name || '' }, started: t, updated: t, src, items: [], done: {}, events: [] };
+  state.order.log = { v: 1, id: newId(), app: APP_VERSION, store: { id: state.store.id || '', name: state.store.name || '' }, started: t, updated: t, src, items: [], done: {}, events: [] };
+}
+// What the reader saw on a read (each line's height on the page, its text, and the close re-reads after ||), kept with the
+// order so a misread can be traced. The line with the customer's name ("Name S. (23 items, 28 qty)") is blanked here.
+function readerLines() {
+  const ls = (state.order.lines || []).slice(0, 2000), txt = l => l.replace(/^-?\d+ /, ''), head = /\(\s*\d+\s+items?\b|\b\d+\s+items?,\s*\d+\s+qty/i;
+  const out = ls.slice();
+  ls.forEach((l, i) => {
+    if (!head.test(txt(l))) return;
+    out[i] = l.replace(/^(-?\d+) .*/, '$1 [order header]');
+    if (i && txt(ls[i - 1]).split(/\s+/).length <= 4 && !/shopping preview/i.test(ls[i - 1])) out[i - 1] = ls[i - 1].replace(/^(-?\d+) .*/, '$1 [order header]');   // a name on its own line just above
+  });
+  return out;
+}
+function logRead(extra) {
+  const o = state.order;
+  if (!o.log) logStart('screenshots');
+  o.log.reads = [...(o.log.reads || []), { t: Date.now(), app: APP_VERSION, update: !!extra.update, lines: readerLines() }].slice(-4);
+  logEvent('read', { ...extra, app: APP_VERSION });
+}
+// A short fingerprint of the map's answers (labels, shelves, section ends, painted areas, doors, learned counts), stamped on
+// each route: a report replayed on a map that has changed since shows a different stamp
+function mapStamp() {
+  if (!state.map) return '';
+  const { saved, name, ...rest } = serialize(false), str = JSON.stringify(rest);
+  let h = 0x811c9dc5; for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 function logEvent(e, extra = {}) {
   const o = state.order;
@@ -2744,7 +2770,7 @@ async function findRoute({ from = null } = {}) {
     if (o.result.startDoor >= 0) o.cameIn = o.result.startDoor;
     const R = o.result, ft = pxPerFoot();
     logEvent('route', { from: from ? 'here' : 'door', stops: R.stops.length - keep.length, kept: keep.length, feet: Math.round(R.total / ft), spark: isFinite(R.app) ? Math.round(R.app / ft) : 0, best: Math.round(R.free / ft),
-      start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)) });
+      start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp() });
   } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
   renderPanel(); draw();
 }
@@ -3059,13 +3085,16 @@ function reportData() {
     ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'img').map(([k, x]) => [k, k === 'name' && !names ? '' : scrub(x)])) : typeof v === 'string' ? strip(v) : v;
   const placed = state.map ? placeItems(o.items).map(q => ({ id: q.it.id, code: q.code, sec: q.it.sec, x: q.x == null ? null : Math.round(q.x), y: q.y == null ? null : Math.round(q.y), how: q.how || '', why: q.why || '' })) : [];
   const r = o.result;
+  const order = scrub(o.log || null);
+  // with names left out, the reader's lines keep only aisle lines, prices and tags; the rest (item names) become …
+  if (order && order.reads && !names) for (const rd of order.reads) rd.lines = rd.lines.map(l => /\[order header\]|aisle|section|\||\$|qty|perish/i.test(l) ? l : l.replace(/^(-?\d+) .*/, '$1 …'));
   return {
-    kind: 'shop-better-report', v: 1, app: APP_VERSION, made: new Date().toISOString(),
+    kind: 'shop-better-report', v: 2, app: APP_VERSION, made: new Date().toISOString(), mapStamp: mapStamp(), shoppedOn: (o.log && o.log.app) || '',
     device: { ua: navigator.userAgent, screen: [screen.width, screen.height], window: [innerWidth, innerHeight], dpr: devicePixelRatio || 1, lang: navigator.language },
     settings: { ...settings }, store: { name: state.store.name || '', sample: !!state.store.sample, kind: state.marks.kind || 'walmart' },
     what: R.what || '', better: R.better || '', names,
     flags: scrub(o.flags || {}), pins: o.pins || {}, options: { start: o.start, end: o.end, cold: !!o.cold },
-    items: scrub(o.items), done: o.done, order: scrub(o.log || null), placed,
+    items: scrub(o.items), done: o.done, order, placed,
     route: r ? { stops: r.stops.map(st => st.items.map(p => p.it.id)), start: r.startName, end: r.endName, total: Math.round(r.total), app: isFinite(r.app) ? Math.round(r.app) : null } : null,
   };
 }
@@ -3085,7 +3114,7 @@ function reportText(data, file) {
   const h = t => t + ':';
   return [h('What happened'), clip(data.what, 1500) || '(not filled in)', '', h('What would make it better'), clip(data.better, 1500) || '(not filled in)', '',
     ...(flagLines.length ? [h('Items marked for review'), ...flagLines, ''] : []),
-    h('Details'), `Shop Better ${APP_VERSION} · ${data.store.kind === 'sams' ? "Sam's Club" : 'Walmart'} map${data.store.name ? ` "${clip(data.store.name, 60)}"` : ''} · ${o.items.length} items${data.route ? ` · ${data.route.stops.length} stops` : ''} · cold last ${o.cold ? 'on' : 'off'} · ${data.device.window.join('x')} window`, '',
+    h('Details'), `Shop Better ${APP_VERSION}${data.shoppedOn && data.shoppedOn !== APP_VERSION ? ` (order shopped on ${data.shoppedOn})` : ''}${(() => { const rs = ((o.log || {}).events || []).filter(e => e.e === 'route' && e.map); const last = rs[rs.length - 1]; return last && last.map !== data.mapStamp ? ' · map changed since the last route' : ''; })()} · ${data.store.kind === 'sams' ? "Sam's Club" : 'Walmart'} map${data.store.name ? ` "${clip(data.store.name, 60)}"` : ''} · ${o.items.length} items${data.route ? ` · ${data.route.stops.length} stops` : ''} · cold last ${o.cold ? 'on' : 'off'} · ${data.device.window.join('x')} window`, '',
     `Report file: ${file} (attached)`].join('\n');
 }
 function reportPage(head) {
@@ -4902,7 +4931,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.11';
+const APP_VERSION = '2.1.12';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4928,5 +4957,5 @@ if (swOn) {
 }
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
