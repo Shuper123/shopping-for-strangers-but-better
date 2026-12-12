@@ -210,11 +210,12 @@ details summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;alig
 .nextbar .after{grid-area:after;font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .nextbar .gotit{grid-area:got;align-self:stretch;min-height:52px;padding:8px 16px;font-size:17px;border-radius:14px}
 .nextbar .undo{grid-area:undo}.nextbar .show{grid-area:show}
-.nextbar .undo,.nextbar .show{align-self:center;width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:20px;display:grid;place-items:center;padding:0;cursor:pointer}
+.nextbar .dots{grid-area:dots;font-size:22px;font-weight:800;line-height:1}
+.nextbar .undo,.nextbar .show,.nextbar .dots{align-self:center;width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:20px;display:grid;place-items:center;padding:0;cursor:pointer}
 .nextbar .show svg{width:22px;height:22px}
 .stops .item .thumb{width:34px;height:34px;border-radius:6px;object-fit:contain;background:#fff;border:1px solid var(--line);vertical-align:middle;margin-right:8px}
 @media (max-width:900px){
-  body.shopping .nextbar{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;grid-template-areas:"num where undo show got" "item item item item got" "after after after after got";column-gap:8px;row-gap:6px;position:fixed;left:8px;right:8px;bottom:calc(var(--tabh) + var(--safeb) + 8px);z-index:5;padding:12px 10px 10px 10px;border-radius:16px;background:var(--bg);border:2px solid var(--accent);box-shadow:0 6px 24px rgba(0,0,0,.25);overflow:hidden}
+  body.shopping .nextbar{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;grid-template-areas:"num where undo show got" "item item item dots got" "after after after after got";column-gap:8px;row-gap:6px;position:fixed;left:8px;right:8px;bottom:calc(var(--tabh) + var(--safeb) + 8px);z-index:5;padding:12px 10px 10px 10px;border-radius:16px;background:var(--bg);border:2px solid var(--accent);box-shadow:0 6px 24px rgba(0,0,0,.25);overflow:hidden}
   body.shopping main{padding-bottom:calc(var(--tabh) + var(--safeb) + 150px)}
 }
 /* half of a split screen: no app bar or tabs, the map fills what's left above the bar */
@@ -227,7 +228,7 @@ details summary{cursor:pointer;font-weight:600;min-height:40px;display:flex;alig
 /* a sliver: the bar is the whole app, edge to edge; the map button goes, the name keeps two lines */
 @media (max-width:900px) and (max-height:330px){
   body.shopping .work,body.shopping .page{display:none}
-  body.shopping .nextbar{inset:0;border-radius:0;border:0;box-shadow:none;padding:10px 12px;grid-template-columns:auto minmax(0,1fr) auto auto;grid-template-areas:"num where undo got" "item item item got" "after after after got";align-content:center}
+  body.shopping .nextbar{inset:0;border-radius:0;border:0;box-shadow:none;padding:10px 12px;grid-template-columns:auto minmax(0,1fr) auto auto;grid-template-areas:"num where undo got" "item item dots got" "after after after got";align-content:center}
   body.shopping .nextbar .show{display:none}
   body.shopping .nextbar .gotit{min-height:64px;padding:8px 20px;font-size:19px}
   body.shopping .nextbar .where b{font-size:26px}
@@ -383,7 +384,7 @@ body.view-edit .panel .sl{gap:2px}
   --go:linear-gradient(180deg,#f45a2c,#e0401a)}
 .num,.summary b,.sumtiles b,.stat b,.nextbar .num b,.nextbar .where b,.party .big{font-variant-numeric:tabular-nums}
 .btn,.chip,.storeswitch,.pastrow,.switchrow,.stops .stopmain,.storecard .pick,.vtools button,.nextbar .undo,.nextbar .show,.helpq{transition:transform .08s ease,background-color .15s,border-color .15s,box-shadow .15s}
-.btn:active:not(:disabled),.chip:active,.storeswitch:active,.pastrow:active,.switchrow:active,.vtools button:active:not(:disabled),.nextbar .undo:active,.nextbar .show:active{transform:scale(.96)}
+.btn:active:not(:disabled),.chip:active,.storeswitch:active,.pastrow:active,.switchrow:active,.vtools button:active:not(:disabled),.nextbar .undo:active,.nextbar .show:active,.nextbar .dots:active{transform:scale(.96)}
 .btn.go{background:var(--go);border-color:transparent;box-shadow:0 2px 8px rgba(232,69,30,.28)}
 .btn.go:disabled{box-shadow:none}
 .card{border-radius:16px;box-shadow:var(--sh1)}
@@ -472,3 +473,28 @@ details[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
 .glossary dt{font-weight:700}
 .glossary dd{margin:0}
 @media (max-width:420px){.glossary{grid-template-columns:1fr}.glossary dd{margin:-4px 0 6px}}
+
+/* an item's own options in the bar: save for the end, mark for review */
+@media (max-width:900px){
+  body.shopping .nextbar.menu{display:flex;flex-direction:column;justify-content:center;gap:8px}
+  .nextbar .mtitle{display:flex;align-items:baseline;gap:8px;white-space:nowrap;overflow:hidden}
+  .nextbar .mtitle b{flex:none;font-size:18px;font-weight:800}
+  .nextbar .mtitle span{font-size:14px;color:var(--mute);overflow:hidden;text-overflow:ellipsis}
+  .nextbar .macts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .nextbar .macts .btn{min-height:44px;padding:6px 8px;font-size:15px}
+}
+@media (max-width:900px) and (max-height:330px){
+  .nextbar .macts{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .nextbar .macts .nothere{display:none}
+}
+.tag.flag{background:#fff4d6;color:#7a4b00;border-color:#f0c36d}
+.card.review .rhead{display:flex;align-items:center;gap:10px}
+.card.review .rhead .grow{display:flex;flex-direction:column;min-width:0}
+.card.review .thumb{width:44px;height:44px;border-radius:8px;object-fit:contain;background:#fff;border:1px solid var(--line);flex:none}
+.card.review textarea,.card textarea{width:100%;box-sizing:border-box;font:inherit;font-size:16px;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink);resize:vertical}
+.card.review .chips{flex-wrap:wrap}
+.row.wrap{flex-wrap:wrap}
+.note.good{color:var(--good)}
+.checkrow{display:flex;gap:10px;align-items:flex-start;margin:10px 0}
+.checkrow input{width:22px;height:22px;flex:none;margin-top:1px}
+.reviewrow{align-items:center;gap:10px;margin-top:8px}

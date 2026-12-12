@@ -10,7 +10,7 @@ const EXTRA_COLORS = ['#bf3989', '#0a7ea4', '#6e7781', '#9a6700'];
 const BLOCKS_V = 4;   // shelf grouping version; 3: end caps find their shelf across the whole cap, a shelf two labels reach for goes to the nearer one
 const STATUS = { r: 'read', i: 'read, I fixed', s: 'found on a second look', p: 'partly read', u: 'placed by you' };
 
-const blankOrder = () => ({ items: [], result: null, start: 'auto', end: settings.anyExit ? 'any' : 'auto', cold: settings.coldLast, pins: {}, done: {}, open: null, note: '', busy: '', reading: null, loaded: false });
+const blankOrder = () => ({ items: [], result: null, start: 'auto', end: settings.anyExit ? 'any' : 'auto', cold: settings.coldLast, pins: {}, done: {}, flags: {}, reviewed: false, open: null, note: '', busy: '', reading: null, loaded: false });
 const state = {
   tab: 'shop',                   // shop, maps or help
   editing: false,                // a map is open in the Maps setup steps
@@ -2122,7 +2122,7 @@ function mergeShots(items) {
 const orderKey = () => 'sfs-order-' + (state.store.id || 'new');
 function saveOrder() {
   const o = state.order;
-  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, readSecs: o.readSecs || 0, cameIn: o.cameIn >= 0 ? o.cameIn : -1, log: o.log || null })); } catch (e) { /* this browser keeps no notes */ }
+  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, flags: o.flags || {}, reviewed: !!o.reviewed, readSecs: o.readSecs || 0, cameIn: o.cameIn >= 0 ? o.cameIn : -1, log: o.log || null })); } catch (e) { /* this browser keeps no notes */ }
 }
 function loadOrder() {
   try {
@@ -2130,7 +2130,7 @@ function loadOrder() {
     // Opening a store shows its home (a new order first, then the last one) unless an order is under way: one with
     // stops still to check off, touched in the last two hours, so the phone closing the app mid-shop costs nothing
     const live = d && Array.isArray(d.items) && d.items.some(it => !(d.done || {})[it.id]) && d.log && Date.now() - (d.log.updated || 0) < 2 * 3600e3;
-    if (d && Array.isArray(d.items)) Object.assign(state.order, { home: d.items.length > 0 && !live, items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, readSecs: d.readSecs || 0, cameIn: Number.isInteger(d.cameIn) ? d.cameIn : -1, log: d.log && d.log.id ? d.log : null });
+    if (d && Array.isArray(d.items)) Object.assign(state.order, { home: d.items.length > 0 && !live, items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, flags: d.flags || {}, reviewed: !!d.reviewed, readSecs: d.readSecs || 0, cameIn: Number.isInteger(d.cameIn) ? d.cameIn : -1, log: d.log && d.log.id ? d.log : null });
   } catch (e) { /* none saved */ }
 }
 
@@ -2151,7 +2151,7 @@ function logEvent(e, extra = {}) {
   L.events.push({ t, e, ...extra });
   if (L.events.length > 500) L.events.splice(0, L.events.length - 500);
   L.items = o.items.map(it => ({ id: it.id, name: it.name || '', code: it.code || '', sec: it.sec, ...(it.cold ? { cold: 1 } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.added ? { added: it.added } : {}) }));
-  L.done = { ...o.done }; L.updated = t;
+  L.done = { ...o.done }; L.flags = JSON.parse(JSON.stringify(o.flags || {})); L.reviewed = !!o.reviewed; L.updated = t;
   if (state.store.name) L.store.name = state.store.name;
   saveOrder(); logPersist();
 }
@@ -2224,7 +2224,7 @@ function showLog(L) {
   if (latest && latest.order) for (const ids of latest.order) for (const id of ids) if (byId[id] && !seen.has(id)) row(byId[id], 0);
   for (const it of L.items) if (!seen.has(it.id)) row(it, 0);
   const evText = x => ({ read: `Read ${x.n} items${x.update ? ` (update, ${x.added || 0} new)` : ''}${x.secs ? ` in ${x.secs} s` : ''}`, route: `Route${x.from === 'here' ? ' from where you were' : ''}: ${x.stops} stops, about ${x.feet ? x.feet.toLocaleString() : '?'} ft`,
-    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off' })[x.e] || x.e;
+    check: `Checked off ${x.where}`, uncheck: `Unchecked ${x.where}`, add: 'Added an item', remove: `Removed ${x.what || 'an item'}`, edit: `Changed ${x.what || 'an item'}`, here: 'Set where you are on the map', pin: `${x.what}`, moved: `Not here: ${x.what}`, finished: 'Last stop checked off', later: `Saved for the end: ${x.what}`, review: `Marked for review${x.what ? ': ' + x.what : ''}`, unreview: 'Unmarked for review', reviewnote: 'Review note', reviewed: 'Reviewed', report: `Report saved${x.file ? ': ' + x.file : ''}` })[x.e] || x.e;
   body.classList.add('big');
   body.replaceChildren(el('h3', { text: `${L.store.name || 'Order'} · ${fmtDate(L.started)}, ${clock(L.started)}` }),
     ...lines.map(t => el('p', { text: t })),
@@ -2240,7 +2240,7 @@ function showLog(L) {
 function shopAgain(L) {                       // load an old list as a new order (for trying the route again)
   const o = state.order;
   if (o.items.length) logEnd('replaced');
-  Object.assign(o, { items: L.items.map(it => ({ id: newId().slice(0, 9), name: it.name, code: it.code, sec: it.sec, ...(it.cold ? { cold: true } : {}), ...(it.letter ? { letter: it.letter } : {}) })), result: null, done: {}, pins: {}, open: null, note: '', stale: false, cameIn: -1 });
+  Object.assign(o, { items: L.items.map(it => ({ id: newId().slice(0, 9), name: it.name, code: it.code, sec: it.sec, ...(it.cold ? { cold: true } : {}), ...(it.letter ? { letter: it.letter } : {}) })), result: null, done: {}, pins: {}, flags: {}, reviewed: false, reviewing: false, open: null, note: '', stale: false, cameIn: -1 });
   logStart('again'); o.log.from = L.id; logEvent('read', { n: o.items.length, again: L.id });
   renderAll(); flash('Loaded. Find the route when ready.');
 }
@@ -2666,7 +2666,7 @@ async function findRoute({ from = null } = {}) {
     const stops = [];
     for (const p of placed) {                 // items a step or two apart are one stop
       if (p.cell < 0 || keptIds.has(p.it.id) || (from && o.done[p.it.id])) continue;
-      const st = stops.find(x => Math.abs(x.x - p.x) <= 20 && Math.abs(x.y - p.y) <= 20);
+      const pin = o.pins[p.it.id] || '', st = stops.find(x => Math.abs(x.x - p.x) <= 20 && Math.abs(x.y - p.y) <= 20 && (o.pins[x.items[0].it.id] || '') === pin);   // an item saved for the end gets a stop of its own
       if (st) st.items.push(p); else stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p] });
     }
     if (!stops.length && !keep.length) { o.busy = ''; o.note = 'None of the items could be placed on this map.'; renderPanel(); return; }
@@ -2820,9 +2820,11 @@ function markItem(st, p, on) {
 // Done with the order: back to the store's home, with this one kept as the last order
 function finishOrder() {
   const o = state.order;
-  if (o.result && o.result.stops.every(stopDone)) logEvent('finished');
-  Object.assign(o, { result: null, home: true, open: null });
-  saveOrder(); renderAll();
+  const lastE = o.log && o.log.events[o.log.events.length - 1];
+  if (o.result && o.result.stops.every(stopDone) && !(lastE && lastE.e === 'finished')) logEvent('finished');
+  Object.assign(o, { result: null, home: true, open: null, reviewing: reviewIds().length && !o.reviewed ? true : false });
+  state.barMenu = null;
+  saveOrder(); renderAll(); if (o.reviewing) window.scrollTo({ top: 0 });
 }
 // The last item checked off: a card with how the order went, and a little confetti (none when the phone asks for less motion)
 function celebrate() {
@@ -2841,7 +2843,7 @@ function celebrate() {
   for (const [k, v] of [['fill', 'none'], ['stroke', 'currentColor'], ['stroke-width', '2.6'], ['stroke-linecap', 'round'], ['stroke-linejoin', 'round']]) tick.setAttribute(k, v);
   badge.append(tick);
   body.replaceChildren(el('div', { cls: 'party' }, el('span', { cls: 'badge' }, badge), el('h2', { text: 'Order done' }),
-    el('p', { text: `Every item is checked off. Head to ${r.endName}.` }),
+    el('p', { text: `Every item is checked off. Head to ${r.endName}.${reviewIds().length ? ` The ${reviewIds().length === 1 ? 'item' : reviewIds().length + ' items'} you marked for review come${reviewIds().length === 1 ? 's' : ''} up next.` : ''}` }),
     el('div', { cls: 'sumtiles', style: `grid-template-columns:repeat(${tiles.length},minmax(0,1fr))` }, ...tiles),
     el('button', { cls: 'btn go big', text: 'Finish the order', on: { click: () => { close(); finishOrder(); } } }),
     el('button', { cls: 'btn alt', text: 'Not yet', on: { click: close } })));
@@ -2863,6 +2865,212 @@ function notHere(st) {
     el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } }));
   dlg.classList.add('on');
 }
+// ---------- items to come back to ----------
+// Save for the end: the item can't be picked now (it needs help, it's behind a pallet), so it becomes the last stop and the
+// rest is planned again from here. Mark for review: the route goes on as it is; the item, with where the app sent you
+// and why, waits for the end of the order, where the map can be fixed or a report sent.
+function flagSnap(st, p) {
+  const o = state.order, r = o.result, k = r ? r.stops.indexOf(st) : -1, code = fixCode(p.it.code);
+  return { t: Date.now(), code, sec: p.it.sec, name: p.it.name || '', stop: k + 1, of: r ? r.stops.length : 0, at: [Math.round(p.x), Math.round(p.y)], how: p.how || '',
+    area: validCode(code) && !isSams() ? (zoneKey(code) || shelfOf(code) || '') : '', checked: Object.values(o.done).filter(v => v > 1e12).length };
+}
+function saveForEnd(st, p) {
+  const o = state.order, { t, ...snap } = flagSnap(st, p);
+  o.pins[p.it.id] = 'last'; state.barMenu = null;
+  logEvent('later', { what: `${p.code} section ${p.it.sec}`, ids: [p.it.id], ...snap });
+  flash("Saved for the end. It's the last stop now.");
+  findRoute({ from: { x: st.x, y: st.y } });
+}
+function markReview(st, p, on = true) {
+  const o = state.order;
+  o.flags = { ...(o.flags || {}) };
+  if (on) { o.flags[p.it.id] = { ...flagSnap(st, p), what: '', note: '', fixed: [] }; o.reviewed = false; } else delete o.flags[p.it.id];
+  state.barMenu = null;
+  logEvent(on ? 'review' : 'unreview', { what: `${p.code} section ${p.it.sec}`, ids: [p.it.id] });
+  if (on) flash("Marked for review. It's waiting for you when you finish.");
+  renderPanel(); draw();
+}
+// from a stop in the list: one item, or pick which
+function reviewPick(st) {
+  const o = state.order, on = p => !!(o.flags || {})[p.it.id];
+  if (st.items.length === 1) { markReview(st, st.items[0], !on(st.items[0])); return; }
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
+  body.replaceChildren(el('h3', { text: 'Which item?' }),
+    ...st.items.map(p => el('button', { cls: 'btn alt wide', text: `${on(p) ? 'Unmark: ' : ''}${p.it.name || p.code} (section ${p.it.sec})`, on: { click: () => { dlg.classList.remove('on'); markReview(st, p, !on(p)); } } })),
+    el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } }));
+  dlg.classList.add('on');
+}
+const OTHER_END = { left: 'right', right: 'left', top: 'bottom', bottom: 'top' };
+// Which end is section 1, for a shelf group or a painted strip, with the end it's set to now marked
+function endDialog(title, axis, now, set) {
+  const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
+  const ends = axis === 'h' ? ['left', 'right'] : axis === 'v' ? ['top', 'bottom'] : ['left', 'right', 'top', 'bottom'];
+  const name = v => v.charAt(0).toUpperCase() + v.slice(1) + ' end' + (v === now ? ' (now)' : '');
+  body.replaceChildren(el('h3', { text: title }), el('p', { text: 'As the map shows it on screen. Every order after this one uses it.' }),
+    el('div', { cls: 'chips big' + (ends.length === 4 ? ' four' : '') }, ...ends.map(v => el('button', { cls: 'chip', 'aria-pressed': String(v === now), text: name(v), on: { click: () => { dlg.classList.remove('on'); if (v !== now) set(v); } } }))),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } })));
+  dlg.classList.add('on');
+}
+const placedBy = f => f.area && f.area !== f.code ? (isDisplayKind(pre(f.area)) ? `put in the ${f.area} area` : `put on the ${f.area} shelf`) : '';
+const REVIEW_WHAT = [['spot', 'Wrong spot on the map'], ['order', 'Wrong time in the route'], ['read', 'Aisle or section read wrong'], ['other', 'Something else']];
+function reviewCard(it, f, q) {
+  const o = state.order, m = state.marks, code = fixCode(it.code), sams = isSams(), ok = validCode(code);
+  const keep = () => { o.flags = { ...o.flags }; if (o.log) { o.log.flags = JSON.parse(JSON.stringify(o.flags)); o.log.updated = Date.now(); } saveOrder(); logPersist(); };   // notes and fixes: saved, not logged as events
+  const did = t => { f.fixed = [...(f.fixed || []), t]; keep(); flash('Saved with the map'); renderPanel(); };
+  const btn = (text, fn) => el('button', { cls: 'btn alt small', text, on: { click: fn } });
+  const fixes = [];
+  if (ok && state.map) fixes.push(btn('Show on map', () => { window.scrollTo({ top: 0, behavior: 'smooth' }); centerOn(f.at && f.at[0] || q && q.x || 0, f.at && f.at[1] || q && q.y || 0, Math.max(state.view.s, 0.5)); }));
+  const sh = ok && !sams ? shelfOf(code) : '', b = sh ? m.blocks.find(x => x.codes.includes(sh)) : null;
+  if (b && (b.start || groupLen(b) >= ASK_LEN * shelfPitch())) {
+    const label = b.codes.length === 1 ? b.codes[0] : `${b.codes[0]} to ${b.codes[b.codes.length - 1]}`;
+    fixes.push(btn(b.start ? `Section 1 of ${sh}: other end?` : `Which end of ${sh} is section 1?`, () => endDialog(`Which end of ${label} is section 1?`, b.axis, b.start,
+      v => { pushUndo(); b.start = v; scheduleSave(); did(`${label}: section 1 set to the ${v} end`); })));
+  }
+  const zk = ok && !sams ? zoneKey(code) : null;
+  if (ok && !sams && isDisplayKind(pre(code)) && zk !== code) fixes.push(btn(`Paint ${code} on its own`, () => { state.sel.zone = code; f.fixed = [...(f.fixed || []), `opened Displays to paint ${code}`]; keep(); openStore(state.store.id, { tab: 'maps', step: 'displays' }); }));
+  const zs = zk ? zoneStrips().find(z => z.code === zk) : null;
+  if (zs) fixes.push(btn(`Section 1 of the ${zk} area?`, () => endDialog(`Which end of the ${zk} area is section 1?`, zs.axis, (m.zoneStart || {})[zk] || null,
+    v => { pushUndo(); m.zoneStart = { ...(m.zoneStart || {}), [zk]: v }; scheduleSave(); did(`${zk} area: section 1 set to the ${v} end`); })));
+  if (ok && !onMapCode(code)) fixes.push(btn(`Add ${code} to the map`, () => quickAddAisle(it)));
+  if (ok) fixes.push(btn('Tap where it really was', () => { f.fixed = [...(f.fixed || []), 'tapped where it really was']; keep(); window.scrollTo({ top: 0, behavior: 'smooth' }); startFix([it], 'place'); }));
+  const note = el('textarea', { rows: 2, placeholder: 'What happened? (optional)', 'aria-label': `What happened with ${it.name || code}` });
+  note.value = f.note || '';
+  note.addEventListener('change', () => { f.note = note.value.trim().slice(0, 1000); keep(); });
+  const where = f.stop ? `Stop ${f.stop} of ${f.of}` : 'Not on the route';
+  return el('div', { cls: 'card review' },
+    el('div', { cls: 'rhead' }, it.img ? el('img', { cls: 'thumb', src: it.img, alt: '' }) : null,
+      el('span', { cls: 'grow' }, el('b', { text: it.name || code || 'Item' }), el('span', { cls: 'note', text: `${code || 'no aisle'} · ${it.sec >= 100 ? 'end cap' : 'section ' + it.sec}` })),
+      el('button', { cls: 'linkbtn', text: 'Remove', on: { click: () => { o.flags = { ...o.flags }; delete o.flags[it.id]; logEvent('unreview', { ids: [it.id] }); renderPanel(); } } })),
+    el('p', { cls: 'note', text: `${where}${placedBy(f) ? ', ' + placedBy(f) : ''}${f.how ? `. The app said: ${f.how}` : ''}.` }),
+    el('p', { cls: 'sl', text: 'What was wrong?' }),
+    el('div', { cls: 'chips' }, ...REVIEW_WHAT.map(([k, t]) => el('button', { cls: 'chip', 'aria-pressed': String(f.what === k), text: t, on: { click: () => { f.what = f.what === k ? '' : k; keep(); renderPanel(); } } }))),
+    f.what === 'read' ? el('p', { cls: 'note', text: 'Open Items on the order to fix its aisle or section, then plan again.' }) : null,
+    f.what === 'order' ? el('p', { cls: 'note', text: 'Back and forth along an aisle usually means section 1 is set at the wrong end. A stop far from the rest usually means the item was placed in the wrong spot.' }) : null,
+    fixes.length ? el('p', { cls: 'sl', text: 'Fix the map' }) : null,
+    fixes.length ? el('div', { cls: 'row wrap' }, ...fixes) : null,
+    (f.fixed || []).length ? el('p', { cls: 'note good', text: 'Done: ' + f.fixed.join('; ') }) : null,
+    note);
+}
+function reviewIds() { const o = state.order; return Object.keys(o.flags || {}).filter(id => o.items.some(it => it.id === id)); }
+function closeReview(reviewed) {
+  const o = state.order;
+  o.reviewing = false;
+  if (reviewed) { o.reviewed = true; logEvent('reviewed', { n: reviewIds().length }); }
+  saveOrder(); renderAll();
+}
+function reviewPage(head) {
+  const o = state.order, ids = reviewIds(), n = ids.length;
+  const placed = state.map ? placeItems(o.items) : [], byId = new Map(placed.map(q => [q.it.id, q]));
+  const add = () => {
+    const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.add('big');
+    const rest = o.items.filter(it => !(o.flags || {})[it.id]);
+    body.replaceChildren(el('h3', { text: 'Which item was off?' }),
+      ...rest.map(it => el('button', { cls: 'btn alt wide', text: `${it.name || it.code || 'Item'} (${it.code || 'no aisle'} · section ${it.sec})`, on: { click: () => {
+        dlg.classList.remove('on'); const q = byId.get(it.id) || { it, x: 0, y: 0, how: '', code: fixCode(it.code) };
+        o.flags = { ...(o.flags || {}), [it.id]: { ...flagSnap({}, q), stop: 0, of: 0, what: '', note: '', fixed: [], later: true } }; o.reviewed = false; logEvent('review', { ids: [it.id], later: true }); renderPanel(); } } })),
+      el('button', { cls: 'btn alt', text: 'Cancel', on: { click: () => dlg.classList.remove('on') } }));
+    dlg.classList.add('on');
+  };
+  return [head,
+    el('div', { cls: 'card' }, el('h3', { text: 'Review this order' }),
+      el('p', { text: n ? `You marked ${n} item${n === 1 ? '' : 's'} for review. Say what was wrong and fix the map if you can; every order after this one uses the fix.` : 'Nothing is marked for review. Pick an item that was off, or send a report about the order.' }),
+      el('button', { cls: 'linkbtn', text: n ? 'Add another item from this order' : 'Pick an item from this order', on: { click: add } })),
+    ...ids.map(id => reviewCard(o.items.find(it => it.id === id), o.flags[id], byId.get(id))),
+    el('div', { cls: 'card' }, el('h3', { text: 'Tell the app maker' }),
+      el('p', { text: "If a fix here doesn't cover it, or you have an idea, send a report. It carries this order and your map, so the problem can be found and fixed." }),
+      el('button', { cls: 'btn alt', text: 'Write a report', on: { click: () => { o.reviewing = 'report'; renderPanel(); window.scrollTo({ top: 0 }); } } })),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn go', text: 'Done reviewing', on: { click: () => closeReview(true) } }),
+      el('button', { cls: 'btn alt', text: 'Later', on: { click: () => closeReview(false) } }))];
+}
+
+// ---------- reports ----------
+// A report is a file: the app and phone, settings, the map file, this order's log (items, routes, check times), where each
+// item was placed, the items marked for review with their notes, and what the driver wrote. Item names and photos are
+// what a customer bought, so they're left out unless the driver ticks the box; aisle codes and sections always go.
+// GitHub takes the file as an attachment on an issue, where the text is prefilled.
+const ISSUES_URL = 'https://github.com/Shuper123/shopping-for-strangers-but-better/issues/new';
+function reportName() { const d = new Date(), z = v => String(v).padStart(2, '0'); return `shop-better-report-${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}.json`; }
+async function buildReport() {
+  const o = state.order, R = o.report || {}, names = !!R.names;
+  const swaps = names ? [] : o.items.filter(it => it.name && it.name.length > 2).map(it => [it.name, it.code || 'item']).sort((a, b) => b[0].length - a[0].length);
+  const strip = s => { for (const [a, b] of swaps) s = s.split(a).join(b); return s; };
+  const scrub = v => Array.isArray(v) ? v.map(scrub) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.entries(v).filter(([k]) => k !== 'img').map(([k, x]) => [k, k === 'name' && !names ? '' : scrub(x)])) : typeof v === 'string' ? strip(v) : v;
+  let map;
+  try { if (!state.store.id) await saveStore(); map = JSON.parse((await mapFileFor(state.store.id)).json); }
+  catch (e) { map = { error: String(e && e.message || e), ...(state.map ? serialize(false) : {}) }; }
+  const placed = state.map ? placeItems(o.items).map(q => ({ id: q.it.id, code: q.code, sec: q.it.sec, x: q.x == null ? null : Math.round(q.x), y: q.y == null ? null : Math.round(q.y), how: q.how || '', why: q.why || '' })) : [];
+  const r = o.result;
+  return {
+    kind: 'shop-better-report', v: 1, app: APP_VERSION, made: new Date().toISOString(),
+    device: { ua: navigator.userAgent, screen: [screen.width, screen.height], window: [innerWidth, innerHeight], dpr: devicePixelRatio || 1, lang: navigator.language },
+    settings: { ...settings }, store: { name: state.store.name || '', sample: !!state.store.sample, kind: state.marks.kind || 'walmart' },
+    what: R.what || '', better: R.better || '', names,
+    flags: scrub(o.flags || {}), pins: o.pins || {}, options: { start: o.start, end: o.end, cold: !!o.cold },
+    items: scrub(o.items), done: o.done, order: scrub(o.log || null), placed,
+    route: r ? { stops: r.stops.map(st => st.items.map(p => p.it.id)), start: r.startName, end: r.endName, total: Math.round(r.total), app: isFinite(r.app) ? Math.round(r.app) : null } : null,
+    map,
+  };
+}
+function issueText(data, file) {
+  const o = state.order, R = o.report || {}, names = !!R.names, clip = (s, n) => (s || '').length > n ? s.slice(0, n) + '…' : (s || '');
+  const what = Object.fromEntries(REVIEW_WHAT);
+  const flagLines = Object.entries(o.flags || {}).map(([id, f]) => {
+    const it = o.items.find(x => x.id === id) || {};
+    return `- ${names && it.name ? clip(it.name, 60) + ', ' : ''}${f.code || it.code || '?'} section ${f.sec}${f.stop ? ` (stop ${f.stop} of ${f.of}` : ' (not on the route'}${placedBy(f) ? ', ' + placedBy(f) : ''})` +
+      `${f.what ? `: ${what[f.what]}` : ''}${f.note ? `. "${clip(names ? f.note : data.flags[id] && data.flags[id].note, 300)}"` : ''}${(f.fixed || []).length ? `. Fixed in the app: ${f.fixed.join('; ')}` : ''}`;
+  });
+  return [`**What happened**`, clip(data.what, 1500) || '(not filled in)', '', `**What would make it better**`, clip(data.better, 1500) || '(not filled in)', '',
+    ...(flagLines.length ? ['**Items marked for review**', ...flagLines, ''] : []),
+    '**Details**', `Shop Better ${APP_VERSION} · ${data.store.kind === 'sams' ? "Sam's Club" : 'Walmart'} map${data.store.name ? ` "${clip(data.store.name, 60)}"` : ''} · ${o.items.length} items${data.route ? ` · ${data.route.stops.length} stops` : ''} · cold last ${o.cold ? 'on' : 'off'} · ${data.device.window.join('x')} window`, '',
+    `**Report file:** please attach \`${file}\` (saved from the app) by dragging it into this box or tapping "Paste, drop, or click to add files".`].join('\n');
+}
+async function shareJson(json, file, title) {
+  for (const type of ['application/json', 'text/plain']) {
+    const f = new File([json], type === 'text/plain' ? file.replace(/\.json$/, '.txt') : file, { type });
+    if (navigator.canShare && navigator.canShare({ files: [f] })) {
+      try { await navigator.share({ files: [f], title }); return true; }
+      catch (e) { if (e && e.name === 'AbortError') return false; }
+    }
+  }
+  downloadBlob(new Blob([json], { type: 'application/json' }), file);
+  flash('Report saved to your downloads');
+  return true;
+}
+function reportPage(head) {
+  const o = state.order, R = o.report = o.report || { what: '', better: '', names: false, file: reportName() };
+  const area = (k, label, ph) => { const t = el('textarea', { rows: 4, placeholder: ph, 'aria-label': label }); t.value = R[k] || ''; t.addEventListener('input', () => { R[k] = t.value.slice(0, 4000); }); return el('label', { cls: 'sl' }, label, t); };
+  const box = el('input', { type: 'checkbox' }); box.checked = !!R.names; box.addEventListener('change', () => { R.names = box.checked; });
+  const status = el('p', { cls: 'note', text: R.saved ? `Saved as ${R.file}.` : '' });
+  const save = async () => {
+    status.textContent = 'Putting the report together';
+    try {
+      const data = await buildReport(); R.file = R.file || reportName();
+      const ok = await shareJson(JSON.stringify(data), R.file, 'Shop Better report');
+      if (ok) { R.saved = true; logEvent('report', { file: R.file, names: !!R.names }); }
+      status.textContent = ok ? `Saved as ${R.file}. Next, open the GitHub issue and attach it.` : '';
+    } catch (e) { status.textContent = 'Could not make the report: ' + (e && e.message || e); }
+  };
+  const issue = async () => {
+    const w = window.open('about:blank', '_blank');            // opened right away so the phone doesn't block it
+    try {
+      const data = await buildReport(), title = `Report: ${(R.what || '').split('\n')[0].slice(0, 70) || (reviewIds().length ? `${reviewIds().length} item${reviewIds().length === 1 ? '' : 's'} marked for review` : 'an order')}`;
+      const url = `${ISSUES_URL}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(issueText(data, R.file))}`;
+      if (w) w.location.href = url; else location.href = url;
+    } catch (e) { if (w) w.close(); flash('Could not open GitHub'); }
+  };
+  return [head,
+    el('div', { cls: 'card' }, el('h3', { text: 'Send a report' }),
+      el('p', { text: 'Describe what went wrong or what would make the app better. The report file carries this order and your map so the problem can be found and fixed.' }),
+      area('what', 'What happened?', 'Like: GR2 items were sent to the GR1 area up front, but GR2 is by the coolers.'),
+      area('better', 'What would make it better?', 'Like: let me paint GR2 on its own.'),
+      el('label', { cls: 'checkrow' }, box, el('span', {}, el('b', { text: 'Include item names and photos' }), el('span', { cls: 'note', text: ' They show what the customer bought. Aisles and sections are always included.' }))),
+      el('div', { cls: 'row wrap' }, el('button', { cls: 'btn go', text: '1. Save the report file', on: { click: save } }),
+        el('button', { cls: 'btn alt', text: '2. Open a GitHub issue', on: { click: issue } })),
+      status,
+      el('p', { cls: 'note', text: "GitHub needs a free account, and issues there are public. The file holds the map, this order's aisles and sections, the routes the app planned, when each item was checked off, your notes, and your phone's screen size and browser. It names the store, but nothing about you: no account, no GPS." })),
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt', text: 'Back to the review', on: { click: () => { o.reviewing = true; renderPanel(); } } }))];
+}
 // The next-stop bar. In split screen beside Spark it is often all that shows (a sliver), so it carries everything
 // needed to walk on: which stop of how many, the aisle and section in big type, who each item is for, a check button
 // and a way to take the last check back. With more height there's also the stop after it and a Show on map button.
@@ -2872,7 +3080,7 @@ const svgIcon = d => { const ns = 'http://www.w3.org/2000/svg', svg = document.c
   svg.append(path); return svg; };
 let barKey = '';
 function renderNextbar() {
-  const bar = $('#nextbar'); bar.replaceChildren();
+  const bar = $('#nextbar'); bar.replaceChildren(); bar.classList.remove('menu');
   const nb = { append: (...xs) => bar.append(...xs.filter(Boolean)) };      // leave out parts that don't apply
   const r = state.tab === 'shop' && state.map && state.order.result; if (!r) return;
   const k = r.stops.findIndex(x => !stopDone(x)), n = r.stops.length, doneN = r.stops.filter(stopDone).length;
@@ -2889,9 +3097,21 @@ function renderNextbar() {
     el('button', { cls: 'btn go gotit', text: 'Done', on: { click: finishOrder } })); return; }
   // one item at a time, the way Spark asks for them: the next one not yet checked off at this stop
   const st = r.stops[k], todo = st.items.filter(p => !o.done[p.it.id]), cur = todo[0], also = todo[1], after = r.stops.slice(k + 1).find(x => !stopDone(x));
+  if (state.barMenu === cur.it.id) {          // the item's own options, in place of the bar so they fit a sliver too
+    const flagged = !!(o.flags || {})[cur.it.id], last = o.pins[cur.it.id] === 'last' && !r.stops.slice(k + 1).some(x => !stopDone(x));
+    bar.classList.add('menu');
+    nb.append(prog, el('span', { cls: 'mtitle' }, el('b', { text: `${cur.code} · ${cur.it.sec >= 100 ? 'end cap' : 'section ' + cur.it.sec}` }), el('span', { text: cur.it.name || '' })),
+      el('div', { cls: 'macts' },
+        last ? null : el('button', { cls: 'btn alt', text: 'Save for the end', on: { click: () => saveForEnd(st, cur) } }),
+        el('button', { cls: 'btn alt', text: flagged ? 'Unmark review' : 'Mark for review', on: { click: () => markReview(st, cur, !flagged) } }),
+        el('button', { cls: 'btn alt nothere', text: 'Not here?', on: { click: () => { state.barMenu = null; startFix([cur.it], 'found'); } } }),
+        el('button', { cls: 'btn alt', text: 'Close', on: { click: () => { state.barMenu = null; renderNextbar(); } } })));
+    return;
+  }
   const item = p => el('span', { cls: 'it1' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null,
     p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
-    el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null);
+    el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null,
+    (o.flags || {})[p.it.id] ? el('span', { cls: 'tag flag', text: 'Review' }) : null);
   const sec = cur.it.sec;
   nb.append(prog,
     el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
@@ -2899,6 +3119,8 @@ function renderNextbar() {
     el('span', { cls: 'items1' }, item(cur)),
     also ? el('span', { cls: 'after', text: `Then also here: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
     undo,
+    el('button', { cls: 'iconbtn dots', 'aria-label': 'More for this item: save for the end, mark for review', title: 'Save for the end, mark for review', on: { click: () => { state.barMenu = cur.it.id; renderNextbar(); } } },
+      el('span', { 'aria-hidden': 'true', text: '⋯' })),
     el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } },
       svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z')),
     el('button', { cls: 'btn go gotit', 'aria-label': 'Got it', on: { click: () => markItem(st, cur, true) } }, svgIcon('M5 12.5l4.5 4.5L19 7.5'), 'Got it'));
@@ -2932,6 +3154,7 @@ function panelShop() {
     return out;
   }
   if (o.busy) { out.push(el('div', { cls: 'card' }, el('b', { id: 'routeBusy', text: o.busy }))); return out; }
+  if (o.reviewing && o.items.length && !o.result) return o.reviewing === 'report' ? reportPage(out[0]) : reviewPage(out[0]);
   const pick = (label, cls, merge = false) => el('label', { cls: cls + ' file' }, label,
     el('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': label, on: { change: e => { const fs = [...e.target.files]; e.target.value = ''; if (fs.length) readOrder(fs, { merge }); } } }));
   const sampleOrder = state.store.sample ? el('button', { cls: 'btn alt', text: 'Use the sample order', on: { click: useSampleOrder } }) : null;
@@ -2977,7 +3200,8 @@ function panelShop() {
     const list = el('ol', { cls: 'stops' });
     r.stops.forEach((st, k) => {
       const key = stopKey(st), done = stopDone(st), open = o.open === key, pinned = st.items.map(p => o.pins[p.it.id]).find(Boolean);
-      const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } logEvent('pin', { what: `${v === 'first' ? 'Do first' : v === 'last' ? 'Do last' : 'Unpinned'}: ${stopWhere(st)}` }); reroute(); };
+      const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } logEvent('pin', { what: `${v === 'first' ? 'Do first' : v === 'last' ? 'Save for the end' : 'Unpinned'}: ${stopWhere(st)}` }); reroute(); };
+      const flagged = st.items.some(p => (o.flags || {})[p.it.id]);
       list.append(el('li', { cls: (done ? 'done' : '') + (k === next ? ' next' : ''), 'data-stop': String(k) },
         el('button', { cls: 'stopmain', 'aria-pressed': String(done), 'aria-label': `Stop ${k + 1}, ${stopWhere(st)}. ${done ? 'Checked off. Tap to undo.' : 'Tap to check off.'}`, on: { click: () => markStop(st, !done) } },
           el('span', { cls: 'num', text: done ? '✓' : String(k + 1) }),
@@ -2985,7 +3209,8 @@ function panelShop() {
             ...st.items.map(p => el('span', { cls: 'item' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
               p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null)),
-            pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Done last' }) : null,
+            pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Saved for the end' }) : null,
+            flagged ? el('span', { cls: 'tag flag', text: 'Marked for review' }) : null,
             ...stopNotes(st).map(t => el('span', { cls: 'note', text: t })),
             ...st.items.filter(p => p.it.check).map(p => el('span', { cls: 'note bad', text: `Check: the ${p.it.check}` })))),
         el('button', { cls: 'btn alt small', text: open ? 'Less' : 'More', 'aria-expanded': String(open), 'aria-label': `More for stop ${k + 1}`, on: { click: () => { o.open = open ? null : key; renderPanel(); } } }),
@@ -2996,10 +3221,11 @@ function panelShop() {
             el('button', { cls: 'btn alt small', text: `Mark where ${c} is`, on: { click: () => { state.sel.addCode = c; state.sel.addFor = c; startFix(st.items.filter(p => p.code === c).map(p => p.it), 'aisle'); } } })),
           !done ? el('button', { cls: 'btn alt small', text: "I'm here: plan the rest", on: { click: () => { markStop(st, true); findRoute({ from: { x: st.x, y: st.y } }); } } }) : null,
           pinned !== 'first' ? el('button', { cls: 'btn alt small', text: 'Do first', on: { click: () => setPin('first') } }) : null,
-          pinned !== 'last' ? el('button', { cls: 'btn alt small', text: 'Do last', on: { click: () => setPin('last') } }) : null,
+          pinned !== 'last' ? el('button', { cls: 'btn alt small', text: 'Save for the end', on: { click: () => setPin('last') } }) : null,
+          el('button', { cls: 'btn alt small', text: flagged && st.items.length === 1 ? 'Unmark review' : 'Mark for review', on: { click: () => reviewPick(st) } }),
           pinned ? el('button', { cls: 'btn alt small', text: 'Unpin', on: { click: () => setPin(null) } }) : null) : null));
     });
-    out.push(el('p', { cls: 'note', text: 'Tap a stop to check it off. More has "Not here?" for an item that was somewhere else.' }), list);
+    out.push(el('p', { cls: 'note', text: 'Tap a stop to check it off. More has Not here?, Save for the end and Mark for review.' }), list);
     if (r.unplaced.length) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'Not on the route' }),
       ...r.unplaced.map(p => {
         const missing = validCode(p.code) && !onMapCode(p.code);
@@ -3108,7 +3334,7 @@ function statsCard(storeId) {
 function freshOrder() {
   const o = state.order;
   logEnd('new');
-  Object.assign(o, { items: [], result: null, done: {}, pins: {}, note: '', open: null, stale: false, cameIn: -1, home: false, cold: settings.coldLast, end: settings.anyExit ? 'any' : 'auto' });
+  Object.assign(o, { items: [], result: null, done: {}, pins: {}, flags: {}, reviewed: false, reviewing: false, note: '', open: null, stale: false, cameIn: -1, home: false, cold: settings.coldLast, end: settings.anyExit ? 'any' : 'auto' });
   saveOrder();
 }
 // The store's home: a new order first, then the last one to carry on with, then past orders
@@ -3132,7 +3358,10 @@ function shopHome(head, pick, sampleOrder) {
       el('div', { cls: 'row', style: 'justify-content:space-between;align-items:center' },
         el('span', {}, el('b', { text: finished ? 'Last order' : 'Order in progress' }),
           el('span', { cls: 'note', text: [started ? `${fmtDate(started)}, ${clock(started)}` : '', `${n} item${n === 1 ? '' : 's'}`, finished ? 'all checked off' : doneN ? `${doneN} checked off` : ''].filter(Boolean).join(' · ') })),
-        el('button', { cls: 'btn alt small', text: finished ? 'Open' : 'Carry on', on: { click: carryOn } }))) : null,
+        el('button', { cls: 'btn alt small', text: finished ? 'Open' : 'Carry on', on: { click: carryOn } })),
+      (() => { const fl = reviewIds().length, review = () => { o.reviewing = true; renderAll(); window.scrollTo({ top: 0 }); };
+        return fl && !o.reviewed ? el('div', { cls: 'row reviewrow' }, el('span', { cls: 'tag flag', text: `${fl} marked for review` }), el('button', { cls: 'btn small', text: 'Review', on: { click: review } }))
+          : el('button', { cls: 'linkbtn', text: fl ? `Reviewed (${fl}). Look again or send a report` : 'Review or report a problem', on: { click: review } }); })()) : null,
     statsCard(state.store.id),
     pastOrdersBox(state.store.id)];
 }
@@ -3150,7 +3379,7 @@ function renderPanel() {
   { const b = $('#dotsBtn'), st = state.tab === 'maps' && state.editing ? state.step : ''; b.hidden = !(st === 'map' || st === 'codes' || st === 'sections'); b.setAttribute('aria-pressed', String(state.showDots)); }
   if (k === 'work') { document.body.classList.toggle('shopping', !!state.order.result); renderNextbar(); keepAwake(); }
   // no route yet: on a phone the map shrinks to a strip so the order comes first
-  const home = k === 'work' && !state.order.result && state.mode !== 'shelfbox';      // drawing a shelf needs the full map
+  const home = k === 'work' && !state.order.result && state.mode !== 'shelfbox' && state.mode !== 'fix' && !state.order.reviewing;      // drawing a shelf, tapping a spot or reviewing needs the full map
   if (document.body.classList.contains('storehome') !== home) { document.body.classList.toggle('storehome', home); requestAnimationFrame(() => { window.dispatchEvent(new Event('resize')); if (state.map) fit(); }); }
 }
 function renderProgress() {
@@ -4428,7 +4657,9 @@ function pageHelp() {
         li(b('Mark where A32 is '), "An even aisle is normally the back of the odd one before it (A32 behind A31). A wall has no back, so a wall like a meat department can be an even aisle of its own. If an even aisle's items were somewhere else entirely, tap More, then Mark where A32 is, and tap the end of its real shelf. Every order after that uses it."),
         li(b('Not here? '), "If an item wasn't where the app put it, tap More on its stop, then Not here?, then tap where you found it. The app remembers that spot for that aisle and section in this store and uses it next time.", helpVideo('clip-nothere', 'Fixing an item that was somewhere else: More, Not here?, then tap the spot')),
         li(b("I'm here: plan the rest "), 're-plans from the stop you are standing at, if you went off the route.'),
-        li(b('Do first and Do last '), 'pin a stop to the start or the end of the walk.'),
+        li(b('Save for the end '), "is for an item you can't get right now: someone has to bring it down, or it's behind a pallet. Tap ⋯ in the bar (or More on its stop), then Save for the end. It becomes the last stop and the rest is planned again from where you are. Do first does the opposite for a stop."),
+        li(b('Mark for review '), "is for an item the app got wrong: the wrong spot, or a route that sent you back and forth. Tap ⋯, then Mark for review, and keep shopping; the route doesn't change. When you tap Done, each marked item comes up with what the app did, a place to say what was wrong, and fixes for the map: which end of the aisle is section 1, painting a display on its own, or tapping where it really was."),
+        li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, save the report file, and open a GitHub issue with your words already in it; attach the file there. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
         li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
@@ -4446,7 +4677,7 @@ function pageHelp() {
         li(b("A route won't start where you parked. "), 'Mark that entrance in the Doors step.'))),
 
     sec('privacy', 'Privacy, terms and credits',
-      p(b('Privacy. '), 'No accounts, no ads, no tracking. Screenshots are read on your phone and never sent anywhere. Maps and orders stay in this browser until you share or delete them; Settings, Delete everything removes it all. The site is hosted on GitHub Pages, which keeps standard server logs of visits.'),
+      p(b('Privacy. '), 'No accounts, no ads, no tracking. Screenshots are read on your phone and never sent anywhere. A report goes only where you send it, and holds only what it lists. Maps and orders stay in this browser until you share or delete them; Settings, Delete everything removes it all. The site is hosted on GitHub Pages, which keeps standard server logs of visits.'),
       p(b('Not affiliated. '), 'This is an independent tool made by a driver. It is not made, endorsed or supported by Walmart Inc. or the Spark Driver™ platform. Walmart and Spark Driver are trademarks of their owners.'),
       p(b('No warranty. '), 'Routes and aisle locations are suggestions and can be wrong; follow the store and the Spark app when they disagree. Use it while you shop, never while driving. It is provided as is, without warranty of any kind.'),
       p(b('Credits. '), 'Text reading uses Tesseract.js and the Tesseract English models, under the Apache License 2.0. ',
@@ -4506,7 +4737,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.4';
+const APP_VERSION = '2.1.5';
 loadSettings();
 state.order = blankOrder();
 {
@@ -4523,5 +4754,5 @@ renderAll();
 if (swOn) navigator.serviceWorker.register('sw.js').catch(() => { /* works without it, just not offline */ });
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { zoneKey, displayPalette, zoneColor, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, logStart, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { zoneKey, displayPalette, zoneColor, buildReport, issueText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
