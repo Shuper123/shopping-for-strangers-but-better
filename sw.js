@@ -2,7 +2,7 @@
 // cache when there isn't. The big files (the text reader, help videos, the sample store) live in a cache of
 // their own that survives app updates; the app downloads them right after install (warmOffline in app.js),
 // so maps can be built and orders read with no signal at all.
-const VERSION = '2.1.10';
+const VERSION = '2.1.11';
 const SHELL_CACHE = 'sfs-shell-' + VERSION, FILES_CACHE = 'sfs-files-6';   // rename FILES_CACHE whenever a file under help/ or sample/ changes
 const CARRY = /\/vendor\//;                  // the reader's files never change, so they carry over to a new files cache
 const SHELL = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
@@ -58,7 +58,9 @@ self.addEventListener('fetch', e => {
     })());
     return;
   }
-  e.respondWith(fetch(req).then(res => {           // network first for the app itself, so updates arrive
+  // network first for the app itself, so updates arrive; no-cache makes the browser check with the server instead of
+  // reusing a copy GitHub Pages said was good for 10 minutes
+  e.respondWith(fetch(req, { cache: 'no-cache' }).then(res => {
     if (res.ok) { const copy = res.clone(); caches.open(SHELL_CACHE).then(c => c.put(req, copy)); }
     return res;
   }).catch(async () => (await caches.match(req, { ignoreSearch: true })) || (await caches.match('index.html')) || Response.error()));
