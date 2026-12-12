@@ -2057,18 +2057,18 @@ function parseOrder(lines, badges = []) {
   const gaps = []; for (let i = 1; i < lines.length; i++) { const g = lines[i].y - lines[i - 1].y; if (g > 0 && g < 200) gaps.push(g); }
   gaps.sort((a, b) => a - b);
   const lineGap = gaps.length ? gaps[gaps.length >> 2] : 30;           // spacing inside an item's name; between items is wider
+  // anything like an "Aisle X | Section N" line, however badly read (or read again up close)
+  const aisleish = x => /a[il1|]s[il1|]e|sect|secti|\|/i.test([x.t, ...(x.alt || [])].join(' '));
   const nameOf = (since, y) => {                                      // the lines right above, with no big gap
     const nm = [];
     for (let i = since.length - 1; i >= 0 && nm.length < 3; i--) {
       if (y - since[i].y > lineGap * 1.8) break;
       y = since[i].y;
-      if (!since[i].cand && !skip.test(since[i].t.trim())) nm.unshift(since[i].t);
+      if (!(since[i].cand && aisleish(since[i])) && !skip.test(since[i].t.trim())) nm.unshift(since[i].t);   // a name line looked at as a possible aisle line stays in the name
     }
     return nm.join(' ').replace(/\s+/g, ' ').replace(/^[^A-Za-z0-9]*([A-Z]{1,3}\s*[—–-]+\s*)?/, '').trim();
   };
   const id = () => Math.random().toString(36).slice(2, 9);
-  // Spark's banner "Some location pins are unavailable on the map": an item with no aisle line is one of those, not a misread
-  const banner = lines.some(l => /pins?\s+are\s+unavailable|locations?\s+(are\s+)?unavailable/i.test(l.t));
   let since = [], open = false;
   for (let k = 0; k < lines.length; k++) {
     const l = lines[k];
@@ -2082,8 +2082,11 @@ function parseOrder(lines, badges = []) {
     }
     if (l.price) {
       // an item whose aisle line couldn't be read at all: keep it, flagged, rather than dropping it
-      // (Spark prints "Item location unavailable" when it doesn't know where an item is: then there's nothing to misread)
-      if (!open) { const name = nameOf(since, l.y), na = banner || since.some(x => /location\s*unavailable|unavailable/i.test(x.t)); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
+      // When Spark doesn't know where an item is, its card has no aisle line at all, just the name and the price (the
+      // item screen says "Item location unavailable"). So: nothing between the name and the price that looks like an
+      // aisle line means no location; something that does means the reader couldn't make it out. (The banner "Some
+      // location pins are unavailable" says nothing about one item: it also shows for painted ones like GR and FT.)
+      if (!open) { const name = nameOf(since, l.y), na = since.some(x => /location\s*unavailable/i.test(x.t)) || !since.some(aisleish); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
       since = []; open = false; continue;
     }
     since.push(l);
@@ -4892,7 +4895,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.1.8';
+const APP_VERSION = '2.1.9';
 loadSettings();
 state.order = blankOrder();
 {
