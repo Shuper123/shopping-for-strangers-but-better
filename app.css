@@ -487,6 +487,7 @@ details[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
   .nextbar .macts .nothere{display:none}
 }
 .tag.flag{background:#fff4d6;color:#7a4b00;border-color:#f0c36d}
+.tag.weigh{background:#e6f4ea;color:#14532d;border-color:#86c79a}
 .card.review .rhead{display:flex;align-items:center;gap:10px}
 .card.review .rhead .grow{display:flex;flex-direction:column;min-width:0}
 .card.review .thumb{width:44px;height:44px;border-radius:8px;object-fit:contain;background:#fff;border:1px solid var(--line);flex:none}

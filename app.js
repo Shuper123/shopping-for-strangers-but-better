@@ -10,7 +10,7 @@ const EXTRA_COLORS = ['#bf3989', '#0a7ea4', '#6e7781', '#9a6700'];
 const BLOCKS_V = 4;   // shelf grouping version; 3: end caps find their shelf across the whole cap, a shelf two labels reach for goes to the nearer one
 const STATUS = { r: 'read', i: 'read, I fixed', s: 'found on a second look', p: 'partly read', u: 'placed by you' };
 
-const blankOrder = () => ({ items: [], result: null, start: 'auto', end: settings.anyExit ? 'any' : 'auto', cold: settings.coldLast, pins: {}, done: {}, flags: {}, reviewed: false, open: null, note: '', busy: '', reading: null, loaded: false });
+const blankOrder = () => ({ items: [], result: null, start: 'auto', end: settings.anyExit ? 'any' : 'auto', cold: settings.coldLast, pins: {}, done: {}, picked: {}, flags: {}, reviewed: false, open: null, note: '', busy: '', reading: null, loaded: false });
 const state = {
   tab: 'shop',                   // shop, maps or help
   editing: false,                // a map is open in the Maps setup steps
@@ -31,7 +31,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { kind: '', codes: [], review: [], doors: [], checkouts: [], checkHours: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {}, tables: {}, fill: blankFill() };
+  return { kind: '', codes: [], review: [], doors: [], checkouts: [], checkHours: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {}, tables: {}, scales: [], fill: blankFill() };
 }
 
 // ---------- small helpers ----------
@@ -104,7 +104,7 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false };
+const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false, weighTogether: true, weighNames: {} };
 const buzz = p => { try { if (settings.buzz && navigator.vibrate) navigator.vibrate(p); } catch (e) { /* no vibration here */ } };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
@@ -1335,6 +1335,7 @@ function render() {
     g.strokeStyle = '#fff'; g.lineWidth = small ? 1.5 : 2; g.stroke();
     g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, q.x, q.y + 0.5);
   };
+  if (st === 'doors') for (const [x, y] of state.marks.scales || []) badge(toScreen(x, y), 'Scale', '#14804a');
   if (st === 'doors' && !isSams() && state.marks.checkouts.length) { const names = checkNames(); state.marks.checkouts.forEach((co, k) => badge(toScreen((co[0] + co[2]) / 2, co[1]), names[k].replace(' self-checkout', '') + ' self-checkout', '#1f6feb')); }
   if (route) {
     if (route.startPt) { const q = toScreen(route.startPt[0], route.startPt[1]); q.y -= 28; badge(q, 'Start', '#137a52'); }
@@ -1438,7 +1439,7 @@ function floorColor() {
 function shiftAll(dx, dy) {
   const m = state.marks, P = p => p && [p[0] + dx, p[1] + dy], Rr = r => r && [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy];
   for (const c of m.codes) { c.x += dx; c.y += dy; }
-  m.doors = m.doors.map(P); m.checkouts = (m.checkouts || []).map(Rr); m.pickup = m.pickup ? P(m.pickup) : null;
+  m.doors = m.doors.map(P); m.scales = (m.scales || []).map(P); m.checkouts = (m.checkouts || []).map(Rr); m.pickup = m.pickup ? P(m.pickup) : null;
   m.fixes = Object.fromEntries(Object.entries(m.fixes || {}).map(([k, p]) => [k, P(p)]));
   for (const b of m.blocks) if (b.shelves) b.shelves = Object.fromEntries(Object.entries(b.shelves).map(([k, r]) => [k, Rr(r)]));
   m.shelfFix = Object.fromEntries(Object.entries(m.shelfFix || {}).map(([k, r]) => [k, Rr(r)]));
@@ -1744,6 +1745,12 @@ function tap(m, screen) {
     if (state.order.result) { logEvent('here', { at: [Math.round(m.x), Math.round(m.y)] }); findRoute({ from: { x: m.x, y: m.y } }); }
     return;
   }
+  if (state.mode === 'scale') {
+    pushUndo(); state.marks.scales = state.marks.scales || [];
+    const i = state.marks.scales.findIndex(([x, y]) => near(x, y, 22));
+    if (i >= 0) state.marks.scales.splice(i, 1); else state.marks.scales.push([Math.round(m.x), Math.round(m.y)]);
+    afterChange(); return;
+  }
   if (state.mode === 'door') {
     pushUndo();
     const i = state.marks.doors.findIndex(([x, y]) => near(x, y, 22));
@@ -1822,6 +1829,7 @@ function renderHint() {
   if (state.mode === 'place' && state.sel.place) msg = isSams() && !SAMS_RE.test(state.sel.place) ? `Tap where aisle ${state.sel.place} is` : `Tap where ${state.sel.place}'s label is`;
   else if (state.mode === 'door') msg = 'Tap each entrance. Tap a door again to remove it.';
   else if (state.mode === 'checkbox') msg = 'Drag a box over one self-checkout area';
+  else if (state.mode === 'scale') msg = 'Tap each produce scale. Tap one again to remove it.';
   else if (state.mode === 'fix') msg = state.sel.fixKind === 'aisle' && isSams() ? `Tap where aisle ${state.sel.addCode} is on the map. Its items go there.` : state.sel.fixKind === 'aisle' ? `Tap where ${state.sel.addCode}'s label would be, at the end of its shelf${state.sel.addFor !== state.sel.addCode ? ` (${state.sel.addFor} is its back)` : ''}` : 'Tap the spot on the map where you found it';
   else if (state.mode === 'here') msg = 'Tap where you are now. The rest of the route is planned from there.';
   else if (state.mode === 'shelfbox') msg = `Drag a box over the whole shelf for ${state.sel.fixCode}`;
@@ -2020,7 +2028,7 @@ function mergeItems(fresh) {
   const used = new Set(), added = [], t = Date.now();
   for (const it of fresh) {
     const m = o.items.find(x => !used.has(x.id) && same(x, it));
-    if (m) { used.add(m.id); continue; }
+    if (m) { used.add(m.id); if (it.perLb) m.perLb = true; continue; }
     const n = { ...it, added: t }; o.items.push(n); added.push(n);
   }
   return added;
@@ -2079,6 +2087,7 @@ function shotOverlap(A, B) {
   return fine && fine.s < 0.04 && (!second || second.s > Math.max(0.03, 3 * fine.s)) ? { d: fine.d, L: fine.L, top, bot } : null;
 }
 const PRICE_RE = /\$\s?\d/;
+const PER_LB = /\$\s?\d[\d.,]*\s*\/\s*[l1I|i]\s?b\b|\bper\s+[l1I|]b\b/i;   // a price per pound, as read: "$2.08/lb", "$0.5 / Ib"
 const QTY_RE = /\b[qgac][tf][yvj]\s*[:.]?\s*([0-9IlSZOo]{1,3})\b/i;
 function renderReading() { const el2 = $('#readNote'); if (el2 && state.order.reading) el2.textContent = state.order.reading.note; }
 const validCode = c => /^[A-Z]{1,3}\d{1,4}$/.test(c);
@@ -2267,12 +2276,14 @@ function parseOrder(lines, badges = []) {
       since = []; open = true; continue;
     }
     if (l.price) {
+      const perLb = PER_LB.test([l.t, ...(l.alt || [])].join(' '));          // "$0.5/lb": sold by weight, weighed at the scale
+      if (open && perLb && items.length) items[items.length - 1].perLb = true;
       // an item whose aisle line couldn't be read at all: keep it, flagged, rather than dropping it
       // When Spark doesn't know where an item is, its card has no aisle line at all, just the name and the price (the
       // item screen says "Item location unavailable"). So: nothing between the name and the price that looks like an
       // aisle line means no location; something that does means the reader couldn't make it out. (The banner "Some
       // location pins are unavailable" says nothing about one item: it also shows for painted ones like GR and FT.)
-      if (!open) { const name = nameOf(since, l.y), na = since.some(x => /location\s*unavailable/i.test(x.t)) || !since.some(aisleish); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
+      if (!open) { const name = nameOf(since, l.y), na = since.some(x => /location\s*unavailable/i.test(x.t)) || !since.some(aisleish); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(perLb ? { perLb: true } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
       since = []; open = false; continue;
     }
     since.push(l);
@@ -2297,6 +2308,7 @@ function mergeShots(items) {
   const best = (a, b) => {                      // one item from two copies: the fuller name
     const m = { ...a };
     if (b.name.length > a.name.length) m.name = b.name;
+    if (b.perLb) m.perLb = true;
     return m;
   };
   const shots = []; for (const it of items) (shots[it.im] = shots[it.im] || []).push(it);
@@ -2314,7 +2326,7 @@ function mergeShots(items) {
 const orderKey = () => 'sfs-order-' + (state.store.id || 'new');
 function saveOrder() {
   const o = state.order;
-  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, flags: o.flags || {}, reviewed: !!o.reviewed, readSecs: o.readSecs || 0, cameIn: o.cameIn >= 0 ? o.cameIn : -1, log: o.log || null })); } catch (e) { /* this browser keeps no notes */ }
+  try { localStorage.setItem(orderKey(), JSON.stringify({ items: o.items, start: o.start, end: o.end, cold: o.cold, pins: o.pins, done: o.done, picked: o.picked || {}, flags: o.flags || {}, reviewed: !!o.reviewed, readSecs: o.readSecs || 0, cameIn: o.cameIn >= 0 ? o.cameIn : -1, log: o.log || null })); } catch (e) { /* this browser keeps no notes */ }
 }
 function loadOrder() {
   try {
@@ -2322,7 +2334,7 @@ function loadOrder() {
     // Opening a store shows its home (a new order first, then the last one) unless an order is under way: one with
     // stops still to check off, touched in the last two hours, so the phone closing the app mid-shop costs nothing
     const live = d && Array.isArray(d.items) && d.items.some(it => !(d.done || {})[it.id]) && d.log && Date.now() - (d.log.updated || 0) < 2 * 3600e3;
-    if (d && Array.isArray(d.items)) Object.assign(state.order, { home: d.items.length > 0 && !live, items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, flags: d.flags || {}, reviewed: !!d.reviewed, readSecs: d.readSecs || 0, cameIn: Number.isInteger(d.cameIn) ? d.cameIn : -1, log: d.log && d.log.id ? d.log : null });
+    if (d && Array.isArray(d.items)) Object.assign(state.order, { home: d.items.length > 0 && !live, items: d.items, start: d.start || 'auto', end: d.end || 'auto', cold: d.cold !== undefined ? !!d.cold : settings.coldLast, pins: d.pins || {}, done: d.done || {}, picked: d.picked || {}, flags: d.flags || {}, reviewed: !!d.reviewed, readSecs: d.readSecs || 0, cameIn: Number.isInteger(d.cameIn) ? d.cameIn : -1, log: d.log && d.log.id ? d.log : null });
   } catch (e) { /* none saved */ }
 }
 
@@ -2368,8 +2380,8 @@ function logEvent(e, extra = {}) {
   const L = o.log, t = Date.now();
   L.events.push({ t, e, ...extra });
   if (L.events.length > 500) L.events.splice(0, L.events.length - 500);
-  L.items = o.items.map(it => ({ id: it.id, name: it.name || '', code: it.code || '', sec: it.sec, ...(it.cold ? { cold: 1 } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.added ? { added: it.added } : {}) }));
-  L.done = { ...o.done }; L.flags = JSON.parse(JSON.stringify(o.flags || {})); L.reviewed = !!o.reviewed; L.updated = t;
+  L.items = o.items.map(it => ({ id: it.id, name: it.name || '', code: it.code || '', sec: it.sec, ...(it.cold ? { cold: 1 } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.added ? { added: it.added } : {}), ...(it.perLb ? { perLb: 1 } : {}), ...(typeof it.weigh === 'boolean' ? { weigh: it.weigh } : {}) }));
+  L.done = { ...o.done }; L.picked = { ...(o.picked || {}) }; L.flags = JSON.parse(JSON.stringify(o.flags || {})); L.reviewed = !!o.reviewed; L.updated = t;
   if (state.store.name) L.store.name = state.store.name;
   saveOrder(); logPersist();
 }
@@ -2854,20 +2866,26 @@ function placeItems(items) {
 }
 
 // Shortest walk through every stop from a start to an end. rank says which stops must come before which:
-// every rank-0 stop, then every rank-1 stop, and so on (do-first, the rest, cold items, do-last).
+// every rank-0 stop, then every rank-1 stop, and so on (do-first, the rest, cold items, do-last). after, if given, is
+// one stop that has to come after some others: the scale, after every item that gets weighed there.
 // Exact for small orders; otherwise many restarts of 2-opt and or-opt moves that keep the ranks in order.
-function bestOrder(D, n, s, e, rank) {
+function bestOrder(D, n, s, e, rank, after) {
   const rk = rank && rank.length === n ? rank : new Array(n).fill(0), d = (a, b) => D[a][b];
   const cost = seq => { let c = d(s, seq[0]) + d(seq[seq.length - 1], e); for (let i = 1; i < seq.length; i++) c += d(seq[i - 1], seq[i]); return c; };
   const inOrder = seq => { for (let i = 1; i < seq.length; i++) if (rk[seq[i]] < rk[seq[i - 1]]) return false; return true; };
+  const A = after && after.needs.length ? after : null, need = new Uint8Array(n);
+  if (A) for (const j of A.needs) need[j] = 1;
+  const valid = seq => { if (!A) return true; let seen = false; for (const x of seq) { if (x === A.k) seen = true; else if (need[x] && seen) return false; } return true; };
+  const repair = seq => { if (valid(seq)) return seq; const i = seq.indexOf(A.k); seq.splice(i, 1); let last = -1; seq.forEach((x, j) => { if (need[x]) last = j; }); seq.splice(last + 1, 0, A.k); return seq; };
   if (n === 1) return { seq: [0], cost: cost([0]) };
   if (n <= 12) {
     const F = 1 << n, best = new Float64Array(F * n).fill(Infinity), par = new Int8Array(F * n).fill(-1), low = new Int8Array(F);
+    const needMask = A ? A.needs.reduce((mk, j) => mk | 1 << j, 0) : 0, ready = (mk, k) => !A || k !== A.k || (mk & needMask) === needMask;
     for (let mk = 0; mk < F; mk++) { let l = 99; for (let k = 0; k < n; k++) if (!(mk >> k & 1) && rk[k] < l) l = rk[k]; low[mk] = l; }
-    for (let j = 0; j < n; j++) if (rk[j] === low[0]) best[(1 << j) * n + j] = d(s, j);
+    for (let j = 0; j < n; j++) if (rk[j] === low[0] && ready(0, j)) best[(1 << j) * n + j] = d(s, j);
     for (let mk = 1; mk < F; mk++) for (let j = 0; j < n; j++) {
       const v = best[mk * n + j]; if (!(mk >> j & 1) || v === Infinity) continue;
-      for (let k = 0; k < n; k++) { if (mk >> k & 1 || rk[k] !== low[mk]) continue; const m2 = mk | 1 << k, c = v + d(j, k); if (c < best[m2 * n + k]) { best[m2 * n + k] = c; par[m2 * n + k] = j; } }
+      for (let k = 0; k < n; k++) { if (mk >> k & 1 || rk[k] !== low[mk] || !ready(mk, k)) continue; const m2 = mk | 1 << k, c = v + d(j, k); if (c < best[m2 * n + k]) { best[m2 * n + k] = c; par[m2 * n + k] = j; } }
     }
     let j = 0, bc = Infinity; for (let k = 0; k < n; k++) { const c = best[(F - 1) * n + k] + d(k, e); if (c < bc) { bc = c; j = k; } }
     const seq = []; let mk = F - 1; while (j >= 0) { seq.push(j); const pj = par[mk * n + j]; mk ^= 1 << j; j = pj; }
@@ -2880,6 +2898,7 @@ function bestOrder(D, n, s, e, rank) {
       const P = i => i < 0 ? s : i >= n ? e : seq[i];
       for (let i = 0; i < n - 1; i++) for (let j = i + 1; j < n; j++) {      // reverse seq[i..j], inside one rank
         if (rk[seq[i]] !== rk[seq[j]]) continue;
+        if (A) { const at = seq.indexOf(A.k); if (at >= i && at <= j && seq.slice(i, j + 1).some(x => need[x])) continue; }   // would put the scale before an item
         const delta = d(P(i - 1), P(j)) + d(P(i), P(j + 1)) - d(P(i - 1), P(i)) - d(P(j), P(j + 1));
         if (delta < -1e-6) { seq.splice(i, j - i + 1, ...seq.slice(i, j + 1).reverse()); changed = true; }
       }
@@ -2890,6 +2909,7 @@ function bestOrder(D, n, s, e, rank) {
         const a = P(i - 1), b = P(i + L), f = seq[i], l = seq[i + L - 1];
         const gain = d(a, f) + d(l, b) - d(a, b);                               // taking the piece out
         const rest = [...seq.slice(0, i), ...seq.slice(i + L)], R = k => k < 0 ? s : k >= rest.length ? e : rest[k];
+        const touch = A && seq.slice(i, i + L).some(x => x === A.k || need[x]), piece = seq.slice(i, i + L);
         let bestD = -1e-6, bestK = -1, bestRev = false;
         for (let k = 0; k <= rest.length; k++) {                                 // put it back between R(k-1) and R(k)
           const x = R(k - 1), y = R(k);
@@ -2897,6 +2917,7 @@ function bestOrder(D, n, s, e, rank) {
           const base = d(x, y);
           for (const rev of [false, true]) {
             if (k === i && !rev) continue;
+            if (touch && !valid([...rest.slice(0, k), ...(rev ? [...piece].reverse() : piece), ...rest.slice(k)])) continue;
             const add = rev ? d(x, l) + d(f, y) - base : d(x, f) + d(l, y) - base;
             if (add - gain < bestD) { bestD = add - gain; bestK = k; bestRev = rev; }
           }
@@ -2914,6 +2935,7 @@ function bestOrder(D, n, s, e, rank) {
       let cur = s;
       for (const R of ranks) { const left = new Set([...Array(n).keys()].filter(k => rk[k] === R)); while (left.size) { let bj = -1, bd = Infinity; for (const k of left) if (d(cur, k) < bd) { bd = d(cur, k); bj = k; } seq.push(bj); left.delete(bj); cur = bj; } }
     } else for (const R of ranks) { const g = [...Array(n).keys()].filter(k => rk[k] === R); for (let i = g.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [g[i], g[j]] = [g[j], g[i]]; } seq.push(...g); }
+    if (A) repair(seq);
     improve(seq);
     const c = cost(seq);
     if (!best || c < best.cost - 1e-6) best = { seq: [...seq], cost: c };
@@ -2926,9 +2948,35 @@ const sideNames = (pts, word) => {
   order.forEach((i, k) => { names[i] = tags ? tags[k] + word : `${word} ${k + 1}`; });
   return names.map(t => t.charAt(0).toUpperCase() + t.slice(1));
 };
-const stopKey = st => st.items.map(p => p.it.id).join('+');
-const stopDone = st => st.items.every(p => state.order.done[p.it.id]);
-const stopWhere = st => !st.items[0].code ? 'Your best guess (no location)' : st.items[0].code + (st.items.every(p => p.it.sec === st.items[0].it.sec) ? ` · section ${st.items[0].it.sec}` : '');
+// ---------- weighing produce together ----------
+// Items priced by the pound get weighed. With Weigh produce together on (Settings), Got it puts one in the cart to weigh
+// later, and the route plans one trip to the scale after the last of them: there each one is weighed and checked off.
+// With no scale marked on the map, that stop is right where the last one is picked up.
+const nameKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function weighOf(it) {
+  if (typeof it.weigh === 'boolean') return it.weigh;
+  const w = (settings.weighNames || {})[nameKey(it.name)];
+  return typeof w === 'boolean' ? w : !!it.perLb && !it.cold;                // per pound, and not meat or deli (those come weighed)
+}
+const weighs = it => !!settings.weighTogether && weighOf(it);
+function setWeigh(it, v) {                        // your choice for an item, remembered for that product in later orders
+  it.weigh = v; const k = nameKey(it.name);
+  if (!k) return;
+  const w = { ...(settings.weighNames || {}) }; delete w[k]; w[k] = v;
+  const ks = Object.keys(w); for (const x of ks.slice(0, Math.max(0, ks.length - 400))) delete w[x];
+  settings.weighNames = w; saveSettings();
+}
+const picked = it => !!(state.order.picked || {})[it.id] && !state.order.done[it.id];
+function setWeighTogether(v) {                    // turned off mid-order: what's in the cart to weigh counts as got
+  settings.weighTogether = v; saveSettings();
+  const o = state.order;
+  if (!v) for (const [id, t] of Object.entries(o.picked || {})) if (!o.done[id]) o.done[id] = t;
+}
+const toWeigh = () => state.order.items.filter(it => weighs(it) && picked(it));            // in the cart, not weighed yet
+const inCart = (st, p) => st.kind !== 'scale' && weighs(p.it) && !!(state.order.picked || {})[p.it.id];
+const stopKey = st => (st.kind === 'scale' ? 'scale:' : '') + st.items.map(p => p.it.id).join('+');
+const stopDone = st => st.items.every(p => state.order.done[p.it.id] || inCart(st, p));
+const stopWhere = st => st.kind === 'scale' ? st.label : !st.items[0].code ? 'Your best guess (no location)' : st.items[0].code + (st.items.every(p => p.it.sec === st.items[0].it.sec) ? ` · section ${st.items[0].it.sec}` : '');
 function stopRank(st) {
   const o = state.order, pins = st.items.map(p => o.pins[p.it.id]);
   if (pins.includes('first')) return 0;
@@ -2960,11 +3008,20 @@ async function findRoute({ from = null } = {}) {
     const keptIds = new Set(keep.flatMap(st => st.items.map(p => p.it.id)));
     const stops = [];
     for (const p of placed) {                 // items a step or two apart are one stop, and so are the items on one table
-      if (p.cell < 0 || keptIds.has(p.it.id) || (from && o.done[p.it.id])) continue;
+      if (p.cell < 0 || keptIds.has(p.it.id) || (from && (o.done[p.it.id] || (weighs(p.it) && (o.picked || {})[p.it.id])))) continue;
       const pin = o.pins[p.it.id] || '', samePin = x => (o.pins[x.items[0].it.id] || '') === pin;   // an item saved for the end gets a stop of its own
       const st = p.table ? stops.find(x => x.table === p.table && samePin(x)) : stops.find(x => !x.table && Math.abs(x.x - p.x) <= 20 && Math.abs(x.y - p.y) <= 20 && samePin(x));
       if (st) st.items.push(p);
       else { const sp = p.table ? tableInfo(p.geo.r).spots : []; stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p], ...(p.table ? { table: p.table } : {}), ...(sp.length ? { cands: sp } : {}) }); }
+    }
+    // weighing produce together: one trip to the scale, after every stop with an item still to pick up for weighing.
+    // With no scale marked, they're weighed right where the last one is picked up: that stop is added once the order is set.
+    const wNow = placed.filter(p => weighs(p.it) && !o.done[p.it.id] && p.cell >= 0), scales = isSams() ? [] : m.scales || [];
+    const needs = wNow.length ? stops.map((x, i) => x.items.some(p => weighs(p.it) && !o.done[p.it.id] && !(o.picked || {})[p.it.id]) ? i : -1).filter(i => i >= 0) : [];
+    let scaleAt = -1;
+    if (wNow.length && scales.length) {
+      const at = [...new Set(scales.map(q => snapCell(G, q[0], q[1])).filter(c => c >= 0))];
+      if (at.length) { scaleAt = stops.length; stops.push({ kind: 'scale', label: 'Scale', items: wNow, x: (at[0] % G.gw + 0.5) * G.C, y: (Math.floor(at[0] / G.gw) + 0.5) * G.C, cell: at[0], ...(at.length > 1 ? { cands: at } : {}) }); }
     }
     if (!stops.length && !keep.length) { o.busy = ''; o.note = 'None of the items could be placed on this map.'; renderPanel(); return; }
     const doorNames = sideNames(m.doors, 'door'), doorEnd = k => ({ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door', k });
@@ -3014,7 +3071,9 @@ async function findRoute({ from = null } = {}) {
     };
     o.busy = 'Finding the shortest order'; renderBusy(); await tick();
     const exitOf = () => ({ cost: 0, door: -1 });   // every end is a door now, so there is no walk after it
-    const rank = stops.map(stopRank), ranked = rank.some(r => r !== rank[0]);
+    const rank = stops.map(stopRank), after = scaleAt >= 0 ? { k: scaleAt, needs } : null;
+    if (after) rank[scaleAt] = needs.length ? Math.max(...needs.map(i => rank[i])) : 1;     // the scale goes with the items it weighs
+    const ranked = rank.some(r => r !== rank[0]);
     const usable = checks.map((c, j) => C0 + j).filter(ci => cellOf(ci) >= 0);
     const solve = rk => {
       let best = null;
@@ -3023,7 +3082,7 @@ async function findRoute({ from = null } = {}) {
         const s = S0 + si;
         if (usable.length) {                           // through a checkout: plan to it, then the shortest way out to an allowed door
           for (const ci of usable) {
-            const r = bestOrder(D, n, s, ci, rk);
+            const r = bestOrder(D, n, s, ci, rk, after);
             for (let k = 0; k < ends.length; k++) {
               const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : (starts[si].kind === 'door' ? s : null);
               if (ei == null) continue;
@@ -3035,7 +3094,7 @@ async function findRoute({ from = null } = {}) {
         }
         for (let k = 0; k < ends.length; k++) {
           const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
-          const r = bestOrder(D, n, s, e, rk), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
+          const r = bestOrder(D, n, s, e, rk, after), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
           if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex, chain: [s, ...r.seq, e] };
         }
       }
@@ -3054,7 +3113,7 @@ async function findRoute({ from = null } = {}) {
       best = top;
       for (const i of multi) {                // stand at that spot: the stop's dot and its items' marks go there
         const c = cellOf(i), x = (c % G.gw + 0.5) * G.C, y = (Math.floor(c / G.gw) + 0.5) * G.C;
-        Object.assign(stops[i], { x, y, cell: c }); for (const p of stops[i].items) { p.x = x; p.y = y; }
+        Object.assign(stops[i], { x, y, cell: c }); if (stops[i].kind !== 'scale') for (const p of stops[i].items) { p.x = x; p.y = y; }
       }
     }
     const free = ranked && n > 1 ? solve(null) : best;
@@ -3062,6 +3121,7 @@ async function findRoute({ from = null } = {}) {
     let app = Infinity;
     if (!from && n > 1) {
       const appSeq = []; for (const p of placed) { const k = stops.findIndex(x => x.items.includes(p)); if (k >= 0 && !appSeq.includes(k)) appSeq.push(k); }
+      if (after) { let last = -1; appSeq.forEach((k, j) => { if (needs.includes(k)) last = j; }); appSeq.splice(last + 1, 0, scaleAt); }   // Spark's order, weighing after the last one
       for (let si = 0; si < starts.length; si++) for (const end of ends) {
         const s = S0 + si, ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei, last = appSeq[appSeq.length - 1];
         let mid = 0; for (let i = 1; i < appSeq.length; i++) mid += D[appSeq[i - 1]][appSeq[i]];
@@ -3070,13 +3130,19 @@ async function findRoute({ from = null } = {}) {
       }
     }
     o.busy = 'Drawing the route'; renderBusy(); await tick();
+    let order = best.seq.map(k => stops[k]);
+    if (wNow.length && scaleAt < 0) {          // no scale marked: weigh them right after the last one is in the cart
+      let at = -1; best.seq.forEach((k, j) => { if (needs.includes(k)) at = j; });
+      const here = at >= 0 ? stops[best.seq[at]] : from ? { x: from.x, y: from.y } : order[0] || null;
+      if (here) order.splice(at + 1, 0, { kind: 'scale', label: 'Weigh them', items: wNow, x: here.x, y: here.y, cell: -1 });
+    }
     const st0 = starts[best.si], en0 = ends[best.k] || ends[0], en = en0.kind === 'back' && best.ci != null ? st0 : en0;   // through a checkout, "back" is out the door you came in
     const seqCells = [cellOf(S0 + best.si), ...best.seq.map(cellOf), ...(best.ci != null ? [cellOf(best.ci)] : []), ...(best.ei == null ? (n && st0.kind !== 'here' ? [cellOf(S0 + best.si)] : []) : [cellOf(best.ei)]), ...(best.exit.door >= 0 && best.ei != null ? [cellOf(X0 + best.exit.door)] : [])];
     const paths = [];
     for (let i = 1; i < seqCells.length; i++) if (seqCells[i - 1] >= 0 && seqCells[i] >= 0) paths.push(walkPath(G, seqCells[i - 1], seqCells[i]));
     const unreachable = best.seq.filter(k => !isFinite(D[S0 + best.si][k]));
     o.result = {
-      stops: [...keep, ...best.seq.map(k => stops[k])], startName: st0.name, endName: en.kind === 'back' ? (st0.kind === 'door' ? st0.name : 'a door') : en.name,
+      stops: [...keep, ...order], startName: st0.name, endName: en.kind === 'back' ? (st0.kind === 'door' ? st0.name : 'a door') : en.name,
       total: best.total, free: free.total, app, paths, unplaced: placed.filter(p => p.cell < 0), unreachable: unreachable.length, from: !!from,
       startPt: st0.kind === 'here' ? null : st0.pt, endPt: en.pt || (st0.kind === 'door' ? st0.pt : null), exitPt: best.exit.door >= 0 ? m.doors[best.exit.door] : null,
       startDoor: st0.kind === 'door' ? st0.k : entered,
@@ -3087,7 +3153,7 @@ async function findRoute({ from = null } = {}) {
     if (o.result.startDoor >= 0) o.cameIn = o.result.startDoor;
     const R = o.result, ft = pxPerFoot();
     logEvent('route', { from: from ? 'here' : 'door', stops: R.stops.length - keep.length, kept: keep.length, feet: Math.round(R.total / ft), spark: isFinite(R.app) ? Math.round(R.app / ft) : 0, best: Math.round(R.free / ft),
-      start: R.startName, end: R.endName, cold: !!o.cold, opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp(),
+      start: R.startName, end: R.endName, cold: !!o.cold, ...(wNow.length ? { weigh: wNow.length, scale: scaleAt >= 0 ? 'scale' : 'in place' } : {}), opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp(),
       ...(usesChecks() ? { checkout: R.checkout, checksOpen: R.checksOpen, checkAt: clock(R.checkAt), closedNow: o.closedChecks || [] } : {}) });
   } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
   renderPanel(); draw();
@@ -3172,7 +3238,7 @@ const noLoc = it => !fixCode(it.code) && !it.guess;
 const watchOf = it => !fixCode(it.code) && (it.watch || it.plan === 'watch');      // (2.1.7 kept it as plan 'watch')
 const looseLeft = () => state.order.items.filter(it => noLoc(it) && !state.order.done[it.id]);
 const watchLeft = () => state.order.items.filter(it => watchOf(it) && !state.order.done[it.id]);
-const allDone = r => !!r && r.stops.every(stopDone) && !looseLeft().length;
+const allDone = r => !!r && r.stops.every(stopDone) && !looseLeft().length && !toWeigh().length;
 function setPlan(it, plan) {
   const o = state.order;
   if (plan === 'watch') { it.watch = !watchOf(it); delete it.ack; if (it.plan === 'watch') delete it.plan; logEvent('plan', { what: it.name || 'item', to: it.watch ? 'watch' : 'nowatch' }); saveOrder(); renderPanel(); return; }
@@ -3223,16 +3289,20 @@ function openChecks(when) {
 }
 const usesChecks = () => !isSams() && state.marks.checkouts.length > 0;
 function markStop(st, on) {
-  const o = state.order, t = Date.now();
-  for (const p of st.items) { if (on) o.done[p.it.id] = t; else delete o.done[p.it.id]; }
-  logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: st.items.map(p => p.it.id) });
+  const o = state.order, t = Date.now(); o.picked = o.picked || {};
+  for (const p of st.items) {
+    if (on) { if (inCart(st, p) || o.done[p.it.id]) continue; if (st.kind !== 'scale' && weighs(p.it)) o.picked[p.it.id] = t; else o.done[p.it.id] = t; }
+    else { delete o.done[p.it.id]; if (st.kind !== 'scale') delete o.picked[p.it.id]; }
+  }
+  logEvent(on ? (st.kind === 'scale' ? 'weigh' : 'check') : 'uncheck', { where: stopWhere(st), ids: st.items.map(p => p.it.id) });
   if (on && allDone(o.result)) { logEvent('finished'); setTimeout(celebrate, 250); }
   renderPanel(); draw();
 }
 function markItem(st, p, on) {
-  const o = state.order, r = o.result;
-  if (on) o.done[p.it.id] = Date.now(); else delete o.done[p.it.id];
-  logEvent(on ? 'check' : 'uncheck', { where: stopWhere(st), ids: [p.it.id] });
+  const o = state.order, r = o.result, cart = st.kind !== 'scale' && weighs(p.it); o.picked = o.picked || {};
+  if (on) { if (cart) o.picked[p.it.id] = Date.now(); else o.done[p.it.id] = Date.now(); }
+  else { delete o.done[p.it.id]; if (st.kind !== 'scale') delete o.picked[p.it.id]; }
+  logEvent(on ? (cart ? 'pick' : st.kind === 'scale' ? 'weigh' : 'check') : 'uncheck', { where: stopWhere(st), ids: [p.it.id] });
   if (on) buzz(15);
   if (on && allDone(r)) { logEvent('finished'); setTimeout(celebrate, 250); }
   renderPanel(); draw();
@@ -3437,8 +3507,8 @@ function reportData() {
     settings: { ...settings }, store: { name: state.store.name || '', sample: !!state.store.sample, kind: state.marks.kind || 'walmart' },
     what: R.what || '', better: R.better || '', names,
     flags: scrub(o.flags || {}), pins: o.pins || {}, options: { start: o.start, end: o.end, cold: !!o.cold },
-    items: scrub(o.items), done: o.done, order, placed,
-    route: r ? { stops: r.stops.map(st => st.items.map(p => p.it.id)), start: r.startName, end: r.endName, total: Math.round(r.total), app: isFinite(r.app) ? Math.round(r.app) : null } : null,
+    items: scrub(o.items), done: o.done, picked: o.picked || {}, weighTogether: !!settings.weighTogether, scales: (state.marks.scales || []).length, order, placed,
+    route: r ? { stops: r.stops.map(st => st.kind === 'scale' ? ['scale', ...st.items.map(p => p.it.id)] : st.items.map(p => p.it.id)), start: r.startName, end: r.endName, total: Math.round(r.total), app: isFinite(r.app) ? Math.round(r.app) : null } : null,
   };
 }
 function reportTitle() {
@@ -3575,7 +3645,7 @@ function drawGlimpse(c, st, p) {
   }
   const q = scr(p.x, p.y);
   g.fillStyle = 'rgba(232,69,30,.25)'; g.beginPath(); g.arc(q.x, q.y, 16, 0, 7); g.fill();
-  badge(q, !p.code ? '?' : p.it.sec >= 100 ? 'end' : String(p.it.sec), '#e8451e');
+  badge(q, p.tag || (!p.code ? '?' : p.it.sec >= 100 ? 'end' : String(p.it.sec)), '#e8451e');
 }
 let glimpseTimer = 0;
 addEventListener('resize', () => { clearTimeout(glimpseTimer); glimpseTimer = setTimeout(() => { if (settings.glimpse && state.tab === 'shop' && state.order.result) renderNextbar(); }, 120); });
@@ -3587,10 +3657,13 @@ function renderNextbar() {
   const k = r.stops.findIndex(x => !stopDone(x)), n = r.stops.length, doneN = r.stops.filter(stopDone).length;
   const o = state.order, lastDone = () => {        // the item checked off most recently
     let best = null, bt = 0;
-    for (const st of r.stops) for (const p of st.items) { const t = o.done[p.it.id]; if (t > bt) { bt = t; best = { st, p }; } }
+    for (const st of r.stops) for (const p of st.items) {
+      const id = p.it.id, t = st.kind === 'scale' ? o.done[id] : weighs(p.it) ? (o.picked || {})[id] || o.done[id] : o.done[id];   // a pick here, its weighing at the scale
+      if (t > bt) { bt = t; best = { st, p }; }
+    }
     return best;
   };
-  const anyDone = r.stops.some(st => st.items.some(p => o.done[p.it.id]));
+  const anyDone = r.stops.some(st => st.items.some(p => o.done[p.it.id] || inCart(st, p)));
   const undo = anyDone ? el('button', { cls: 'iconbtn undo', 'aria-label': 'Undo the last check', title: 'Undo the last check', on: { click: () => { const b = lastDone(); if (b) markItem(b.st, b.p, false); } } },
     el('span', { 'aria-hidden': 'true', text: '↶' })) : null;
   const prog = el('span', { cls: 'prog', 'aria-hidden': 'true' }, el('span', { style: `width:${Math.round(100 * doneN / n)}%` }));
@@ -3614,9 +3687,13 @@ function renderNextbar() {
   if (k < 0) { nb.append(prog, el('span', { cls: 'where' }, el('b', { text: 'All done' })), el('span', { cls: 'items1', text: `Head to ${r.endName}.` }), undo,
     el('button', { cls: 'btn go gotit', text: 'Done', on: { click: finishOrder } })); return; }
   // one item at a time, the way Spark asks for them: the next one not yet checked off at this stop
-  const st = r.stops[k], todo = st.items.filter(p => !o.done[p.it.id]), cur = todo[0], also = todo[1], after = r.stops.slice(k + 1).find(x => !stopDone(x));
+  const st = r.stops[k], todo = st.items.filter(p => !o.done[p.it.id] && !inCart(st, p)), cur = todo[0], also = todo[1], after = r.stops.slice(k + 1).find(x => !stopDone(x));
+  const scale = st.kind === 'scale', wList = [...new Map(r.stops.filter(x => x.kind !== 'scale').flatMap(x => x.items).filter(p => weighs(p.it)).map(p => [p.it.id, p])).values()];
+  const wTag = p => { const i = wList.findIndex(q => q.it.id === p.it.id); return i >= 0 ? `Weigh ${i + 1}/${wList.length}` : ''; };
+  const thenTo = x => x.kind === 'scale' ? `Then ${x.label === 'Scale' ? 'to the scale' : 'weigh them'}: ${x.items.filter(p => !o.done[p.it.id]).length} to weigh` : `Then ${stopWhere(x)}`;
+  const whereTxt = !scale ? null : `weigh ${st.items.length - todo.length + 1} of ${st.items.length}`;
   watching = watching.filter(it => it !== cur.it);           // a best guess you're standing at is the item itself
-  if (state.barMenu === cur.it.id) {          // the item's own options, in place of the bar so they fit a sliver too
+  if (state.barMenu === cur.it.id && !scale) {          // the item's own options, in place of the bar so they fit a sliver too
     const flagged = !!(o.flags || {})[cur.it.id], last = o.pins[cur.it.id] === 'last' && !r.stops.slice(k + 1).some(x => !stopDone(x));
     bar.classList.add('menu');
     nb.append(prog, el('span', { cls: 'mtitle' }, el('b', { text: `${cur.code} · ${cur.it.sec >= 100 ? 'end cap' : 'section ' + cur.it.sec}` }), el('span', { text: cur.it.name || '' })),
@@ -3631,30 +3708,31 @@ function renderNextbar() {
   const item = p => el('span', { cls: 'it1' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null,
     p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
     el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null,
+    !scale && wTag(p) ? el('span', { cls: 'tag weigh', text: wTag(p) }) : null,
     (o.flags || {})[p.it.id] ? el('span', { cls: 'tag flag', text: 'Review' }) : null);
   const sec = cur.it.sec;
-  const got = el('button', { cls: 'btn go gotit', 'aria-label': 'Got it', on: { click: () => markItem(st, cur, true) } }, svgIcon('M5 12.5l4.5 4.5L19 7.5'), 'Got it');
-  const dots = el('button', { cls: 'iconbtn dots', 'aria-label': 'More for this item: save for the end, mark for review', title: 'Save for the end, mark for review', on: { click: () => { state.barMenu = cur.it.id; renderNextbar(); } } },
+  const got = el('button', { cls: 'btn go gotit', 'aria-label': scale ? 'Weighed' : 'Got it', on: { click: () => markItem(st, cur, true) } }, svgIcon('M5 12.5l4.5 4.5L19 7.5'), scale ? 'Weighed' : 'Got it');
+  const dots = scale ? null : el('button', { cls: 'iconbtn dots', 'aria-label': 'More for this item: save for the end, mark for review', title: 'Save for the end, mark for review', on: { click: () => { state.barMenu = cur.it.id; renderNextbar(); } } },
     el('span', { 'aria-hidden': 'true', text: '⋯' }));
   const mapIcon = () => svgIcon('M12 21s-6.5-6.1-6.5-11a6.5 6.5 0 0 1 13 0c0 4.9-6.5 11-6.5 11Z M12 12.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z');
   if (settings.glimpse && isSliver() && state.map) {   // the sliver with a little map in place of the item row
     bar.classList.add('glimpse');
-    const c = el('canvas', { cls: 'gl', role: 'img', 'aria-label': `Map around ${cur.code}, section ${sec}` });
+    const c = el('canvas', { cls: 'gl', role: 'img', 'aria-label': scale ? `Map around the ${st.label === 'Scale' ? 'scale' : 'spot to weigh'}` : `Map around ${cur.code}, section ${sec}` });
     nb.append(prog, el('div', { cls: 'glwrap' }, c,
-        el('span', { cls: 'gllabel' }, el('span', { cls: 'glnum', text: `${k + 1}/${n}` }), el('b', { text: cur.code || 'Guess' }), el('span', { text: !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
-        el('span', { cls: 'glname', text: cur.it.name || '' })),
+        el('span', { cls: 'gllabel' }, el('span', { cls: 'glnum', text: `${k + 1}/${n}` }), el('b', { text: scale ? st.label : cur.code || 'Guess' }), el('span', { text: scale ? whereTxt : !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
+        el('span', { cls: 'glname', text: (cur.it.name || '') + (!scale && wTag(cur) ? ` · ${wTag(cur)}` : '') })),
       el('div', { cls: 'glside' }, got, el('div', { cls: 'glrow' }, undo, dots,
         el('button', { cls: 'iconbtn glclose', 'aria-label': 'Hide the map', title: 'Hide the map', on: { click: () => { settings.glimpse = false; saveSettings(); renderNextbar(); } } }, el('span', { 'aria-hidden': 'true', text: '✕' })))));
-    requestAnimationFrame(() => drawGlimpse(c, st, cur));
+    requestAnimationFrame(() => drawGlimpse(c, st, scale ? { ...cur, geo: null, x: st.x, y: st.y, tag: 'Scale' } : cur));
     const key = `${k}|${cur.it.id}`; if (key !== barKey) barKey = key;
     return;
   }
   nb.append(prog,
     el('span', { cls: 'num', 'aria-label': `Stop ${k + 1} of ${n}` }, el('b', { text: String(k + 1) }), el('small', { text: `/${n}` })),
-    el('span', { cls: 'where' }, el('b', { text: cur.code || 'Guess' }), el('span', { text: !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
+    el('span', { cls: 'where' }, el('b', { text: scale ? st.label : cur.code || 'Guess' }), el('span', { text: scale ? whereTxt : !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
     el('span', { cls: 'items1' }, item(cur)),
     watching.length ? el('button', { cls: 'after watch', text: `Watching for: ${watching.map(it => it.name || 'item').join(', ')}. Tap when found`, on: { click: () => { state.barMenu = 'loose:' + watching[0].id; renderNextbar(); } } })
-      : also ? el('span', { cls: 'after', text: `Then also here: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: `Then ${stopWhere(after)}` }) : null,
+      : also ? el('span', { cls: 'after', text: `Then ${scale ? 'weigh' : 'also here'}: ${also.it.name || also.code}` }) : after ? el('span', { cls: 'after', text: thenTo(after) }) : null,
     undo, dots,
     el('button', { cls: 'iconbtn show', 'aria-label': 'Show this stop on the map', title: 'Show on the map', on: { click: () => { if (isSliver()) { settings.glimpse = true; saveSettings(); renderNextbar(); } else centerOn(st.x, st.y, Math.max(state.view.s, 0.6)); } } }, mapIcon()),
     got);
@@ -3742,13 +3820,17 @@ function panelShop() {
           el('span', { cls: 'grow' }, el('b', { text: stopWhere(st) }),
             ...st.items.map(p => el('span', { cls: 'item' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
-              p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null)),
+              p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null,
+              st.kind === 'scale' ? (o.done[p.it.id] ? el('span', { cls: 'tag', text: 'Weighed' }) : null) : inCart(st, p) && !o.done[p.it.id] ? el('span', { cls: 'tag weigh', text: 'In the cart to weigh' }) : weighs(p.it) && !o.done[p.it.id] ? el('span', { cls: 'tag weigh', text: 'Weigh later' }) : null)),
             pinned ? el('span', { cls: 'tag', text: pinned === 'first' ? 'Done first' : 'Saved for the end' }) : null,
             flagged ? el('span', { cls: 'tag flag', text: 'Marked for review' }) : null,
             ...stopNotes(st).map(t => el('span', { cls: 'note', text: t })),
             ...st.items.filter(p => p.it.check).map(p => el('span', { cls: 'note bad', text: `Check: the ${p.it.check}` })))),
         el('button', { cls: 'btn alt small', text: open ? 'Less' : 'More', 'aria-expanded': String(open), 'aria-label': `More for stop ${k + 1}`, on: { click: () => { o.open = open ? null : key; renderPanel(); } } }),
-        open ? el('div', { cls: 'acts' },
+        open && st.kind === 'scale' ? el('div', { cls: 'acts' },
+          el('button', { cls: 'btn alt small', text: 'Show on map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
+          el('p', { cls: 'note', text: st.label === 'Scale' ? 'Every item priced by the pound is weighed here, after the last one is in the cart.' : 'No scale is marked on this map, so they are weighed right after the last one is in the cart. Mark the scale in Maps, under Doors, and the route plans the walk to it.' })) : null,
+        open && st.kind !== 'scale' ? el('div', { cls: 'acts' },
           el('button', { cls: 'btn alt small', text: 'Show on map', on: { click: () => centerOn(st.x, st.y, Math.max(state.view.s, 0.6)) } }),
           el('button', { cls: 'btn alt small', text: 'Not here?', on: { click: () => notHere(st) } }),
           ...[...new Set(st.items.map(p => p.code).filter(c => !isSams() && validCode(c) && num(c) % 2 === 0 && shelfOf(c) !== c && onMapCode(c)))].map(c =>
@@ -3797,6 +3879,8 @@ function panelShop() {
       el('label', { cls: 'mini' }, 'Section', el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, value: it.sec, 'aria-label': 'Section', on: { change: e => { upd('sec', Math.max(1, +e.target.value || 1)); if (it.check) { delete it.check; saveOrder(); renderPanel(); } } } })),
       el('button', { cls: 'chip', 'aria-label': `Order letter: ${it.letter || 'none'}. Tap to change.`, on: { click: () => { upd('letter', nextLetter(it.letter)); if (!it.letter) delete it.letter; renderPanel(); } } }, it.letter ? el('span', { cls: 'letter ' + it.letter, text: it.letter }) : el('span', { text: 'Letter' })),
       el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
+      settings.weighTogether && (it.perLb || pre(code) === 'AP' || typeof it.weigh === 'boolean' || typeof (settings.weighNames || {})[nameKey(it.name)] === 'boolean')
+        ? el('button', { cls: 'chip', 'aria-pressed': String(weighOf(it)), text: 'Weigh', title: 'Weighed at the scale with the other items priced by the pound', on: { click: () => { setWeigh(it, !weighOf(it)); if (!it.weigh && (o.picked || {})[it.id] && !o.done[it.id]) o.done[it.id] = o.picked[it.id]; if (o.result) o.stale = true; logEvent('edit', { what: `weigh of ${it.name || it.code || 'an item'}`, to: it.weigh }); renderPanel(); } } }) : null,
       el('button', { cls: 'rm', text: '×', title: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
       it.added ? el('span', { cls: 'tag new', text: `Added ${clock(it.added)}` }) : null,
       !code ? el('span', { cls: 'note', text: it.noloc ? 'Spark has no location for this item.' : it.guess ? 'No aisle; your best guess on the map is used.' : "No aisle for this item. If Spark shows \"Item location unavailable\" for it, Spark doesn't know either. If Spark has an aisle, type it in." }) : null,
@@ -3818,6 +3902,9 @@ function panelShop() {
   const opts = el(r ? 'details' : 'div', r ? { open: o.optsOpen ? true : undefined, on: { toggle: e => { o.optsOpen = e.target.open; } } } : { cls: 'card' }, r ? el('summary', { text: 'Route options' }) : el('h3', { text: 'Route options' }),
     el('label', { cls: 'switch' }, el('span', {}, 'Cold items last', el('small', { text: nCold ? `${nCold} item${nCold === 1 ? '' : 's'} in this order ${nCold === 1 ? 'is' : 'are'} tagged Perishable or marked Cold.` : 'No cold items in this order.' })),
       el('input', { type: 'checkbox', role: 'switch', checked: o.cold ? true : undefined, on: { change: e => { o.cold = e.target.checked; changed(); } } })),
+    (() => { const wN = o.items.filter(weighOf).length, noScale = !isSams() && !(m.scales || []).length;
+      return el('label', { cls: 'switch' }, el('span', {}, 'Weigh produce together', el('small', { text: wN ? `${wN} item${wN === 1 ? '' : 's'} priced by the pound: Got it puts each in the cart, then you weigh them all in one go${noScale ? ', right after the last one. Mark the scale in Maps, under Doors, and the route plans the walk to it.' : ' at the scale.'}` : 'No items priced by the pound in this order.' })),
+        el('input', { type: 'checkbox', role: 'switch', checked: settings.weighTogether ? true : undefined, on: { change: e => { setWeighTogether(e.target.checked); logEvent('weighmode', { on: e.target.checked }); changed(); } } })); })(),
     el('h3', { text: 'Start at' }),
     el('div', { cls: 'chips' }, chip(o.start === 'auto', m.doors.length > 1 ? 'Best door' : doorNames[0] || 'Door', () => { o.start = 'auto'; changed(); }),
       ...(m.doors.length > 1 ? m.doors.map((_, k) => chip(o.start === 'door:' + k, doorNames[k], () => { o.start = 'door:' + k; changed(); })) : [])),
@@ -3884,7 +3971,7 @@ function statsCard(storeId) {
 function freshOrder() {
   const o = state.order;
   logEnd('new');
-  Object.assign(o, { items: [], result: null, done: {}, pins: {}, flags: {}, reviewed: false, reviewing: false, note: '', open: null, stale: false, cameIn: -1, home: false, cold: settings.coldLast, end: settings.anyExit ? 'any' : 'auto' });
+  Object.assign(o, { items: [], result: null, done: {}, picked: {}, pins: {}, flags: {}, reviewed: false, reviewing: false, note: '', open: null, stale: false, cameIn: -1, home: false, cold: settings.coldLast, end: settings.anyExit ? 'any' : 'auto' });
   saveOrder();
 }
 // The store's home: a new order first, then the last one to carry on with, then past orders
@@ -4163,6 +4250,11 @@ function panelDoors() {
           el('button', { cls: 'linkbtn', text: 'Remove', on: { click: () => { pushUndo(); m.checkouts.splice(k, 1); m.checkHours = H.filter((_, j) => j !== k); afterChange(); } } })); }),
       el('div', { cls: 'row' }, el('button', { cls: 'btn alt small' + (state.mode === 'checkbox' ? ' on' : ''), text: state.mode === 'checkbox' ? 'Drag a box on the map' : m.checkouts.length ? 'Box another area' : 'Box a self-checkout area', on: { click: () => setMode(state.mode === 'checkbox' ? 'pan' : 'checkbox') } })));
   }
+  const sc = (m.scales || []).length;
+  out.push(el('h4', { text: 'Produce scales (optional)' }),
+    el('p', { cls: 'note', text: "Tap each scale in produce. Items priced by the pound are picked up first and weighed together, so the route plans one trip to a scale after the last of them." }),
+    sc ? el('div', { cls: 'chips' }, ...m.scales.map(([x, y], i) => el('button', { cls: 'chip', text: `Scale ${i + 1}`, on: { click: () => centerOn(x, y, Math.max(state.view.s, 0.6)) } }))) : null,
+    el('div', { cls: 'row' }, el('button', { cls: 'btn alt small' + (state.mode === 'scale' ? ' on' : ''), text: state.mode === 'scale' ? 'Done with scales' : sc ? 'Tap more scales' : 'Mark the scales', on: { click: () => setMode(state.mode === 'scale' ? 'door' : 'scale') } })));
   out.push(deckFoot(null, { label: n ? 'Looks good, next' : 'Next' }));
   return out;
 }
@@ -4817,6 +4909,7 @@ function serialize(withImage) {
     lines: m.lines, zoneStart: m.zoneStart || {}, notAisles: m.notAisles || [], backs: m.backs || {},
     secCount: m.secCount || {}, secSeen: m.secSeen || {}, secPending: m.secPending || {},
     ...(m.tables && Object.keys(m.tables).length ? { tables: m.tables } : {}),
+    ...(m.scales && m.scales.length ? { scales: m.scales } : {}),
     ...(m.fill && (m.fill.pad.some(Boolean) || Object.keys(m.fill.floor).length || Object.keys(m.fill.wall).length || m.fill.ok) ? { fill: m.fill } : {}),
     ...(withImage ? { mapImage: withImage } : {}),
   };
@@ -4827,7 +4920,7 @@ function deserialize(d) {
   const marks = unpack({
     kind: d.kind === 'sams' ? 'sams' : '',
     codes: (d.codes || []).map(([c, x, y, st]) => ({ c: String(c), x: +x, y: +y, st: String(st || 'r') })),
-    review: (d.review || []).map(String), doors: (d.doors || []).map(pt2).filter(Boolean),
+    review: (d.review || []).map(String), doors: (d.doors || []).map(pt2).filter(Boolean), scales: (Array.isArray(d.scales) ? d.scales : []).map(pt2).filter(Boolean),
     checkouts: (Array.isArray(d.checkouts) ? d.checkouts : d.checkout ? [d.checkout] : []).filter(r => Array.isArray(r) && r.length === 4).map(r => r.map(Number)),
     checkHours: (Array.isArray(d.checkHours) ? d.checkHours : []).map(h => h && !h.always && /^\d{1,2}:\d{2}$/.test(h.open) && /^\d{1,2}:\d{2}$/.test(h.close) ? { always: false, open: h.open, close: h.close } : { always: true }),
     pickup: pt2(d.pickup), fixes: Object.fromEntries(Object.entries(d.fixes || {}).map(([k, p]) => [String(k), pt2(p)]).filter(([, p]) => p)),
@@ -5234,7 +5327,7 @@ function pageHelp() {
         p("The Dots button by the map hides the dots for a moment, so you can read the labels underneath them.")),
         helpVideo('clip-unlabeled', 'Naming a shelf the app outlined in red because it had no label')),
       step(4, 'Even aisles', ['The map only shows odd aisle numbers, so the app assumes each even aisle is the other side of the shelf before it: A14 is the back of A13. That is right for most aisles. It asks only about the ones where it might be wrong: a shelf along an outside wall (it has no back side) and the AC cooler stations. The odd shelf in question is outlined in gold.', "Answer On the back, Its own shelf, or No D2 if that aisle doesn't exist. For Its own shelf, drag a box over where the aisle really is, then tap which end is section 1. Why it matters: if the app guesses wrong, every item in that aisle sends you to the wrong side of the store.", "If some other even aisle turns out to be somewhere else, open Another even aisle is somewhere else at the bottom of the step, type it and draw it."], 'clip-backs', 'Checking even aisles: one is on the back, one is a shelf of its own drawn with a box'),
-      step(5, 'Doors', ['Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', "Optional, for Walmart maps: box each self-checkout area, and give its hours if it isn't always open. Spark orders are cleared at a self-checkout, so the route plans the walk out past one that's open when you'll get there, and picks the door you start from, the order and the door you leave by to suit. Nothing tells you which checkout to use; the line on the map just goes through it. Walmart doesn't publish these hours, and stores often keep the lanes for Spark and Walmart+ open all day while closing the rest early and late, so set them from what you see."], 'clip-doors', 'Marking two doors'),
+      step(5, 'Doors', ['Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', "Optional, for Walmart maps: box each self-checkout area, and give its hours if it isn't always open. Spark orders are cleared at a self-checkout, so the route plans the walk out past one that's open when you'll get there, and picks the door you start from, the order and the door you leave by to suit. Nothing tells you which checkout to use; the line on the map just goes through it. Walmart doesn't publish these hours, and stores often keep the lanes for Spark and Walmart+ open all day while closing the rest early and late, so set them from what you see.", "Optional too: tap each scale in produce. Items priced by the pound are picked up first and weighed together, so the route plans one trip to a scale after the last of them."], 'clip-doors', 'Marking two doors'),
       step(6, 'Displays', ["Some items aren't in an aisle. Spark lists them under display codes like GR1 or FT2: pallets and end displays. Each number is its own place in the store. GR1 can be up front while GR2 is next to the AC coolers, so each one has its own color to paint.", 'Pick a code and paint roughly where it stands. If it runs in a row, paint the row as a strip; the next step asks which end is section 1, and each item goes to its own section along it.', 'Every kind shows 1 and 2, because a kind with a 1 usually has a 2. Paint only the ones your store has. If an order shows a higher number, like GR3, it appears in the list too.', 'This step is optional, but an item whose display isn\'t painted shows under Not on the route.'], 'clip-displays', 'Painting GR1 and GR2 in their own spots'),
       el('div', { id: 'help-sections' }),
       step(7, 'Sections', ["The map shows where each shelf is but not which end its sections count from. The app outlines one shelf at a time; tap the end where section 1 is and it moves to the next. Tiny fixtures are skipped: their items just go to the middle. Produce tables (AP) and pallets like AC are skipped too, since their sections don't say which side an item is on: each is one stop, reached from whichever side is closest. Under More you can switch a kind back to aisle rules.", "Not sure which end? Look up any item from that shelf in the Walmart app. Its section number and map pin show which end the low numbers are. In a hurry? Answer the rest sets every left-right shelf, or every up-down one, in one tap.", "How many sections a shelf has is estimated from its length, about 4 feet each, and raised when an order shows a higher section. If you've counted them in the store, enter the count under Sections in these aisles."], 'clip-sections', 'Answering which end of each shelf is section 1'),
@@ -5271,6 +5364,7 @@ function pageHelp() {
         li(b('Save for the end '), "is for an item you can't get right now: someone has to bring it down, or it's behind a pallet. Tap ⋯ in the bar (or More on its stop), then Save for the end. It becomes the last stop and the rest is planned again from where you are. Do first does the opposite for a stop."),
         li(b('Mark for review '), "is for an item the app got wrong: the wrong spot, or a route that sent you back and forth. Tap ⋯, then Mark for review, and keep shopping; the route doesn't change. When you tap Done, each marked item comes up with what the app did, a place to say what was wrong, and fixes for the map: which end of the aisle is section 1, painting a display on its own, or tapping where it really was."),
         li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed, and only the app maker sees it. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
+        li(b('Weigh produce together: '), "Items Spark prices by the pound (it shows $0.50/lb under them) are weighed at the produce scale. Instead of walking to the scale after each one, Got it puts it in the cart, its tag counts them (Weigh 2/4), and once the last is in, the route goes to the scale: Weighed checks each off in turn. With no scale marked in Doors, you weigh them right after the last one. To change which items get weighed, tap Weigh on an item in the list; that product is remembered. Turn it off in Route options or Settings."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name. If the map has self-checkout areas, Self-checkout closed right now lets you tap one that is closed today, and the route plans around it.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
         li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
@@ -5307,6 +5401,7 @@ function openSettings() {
     el('section', {}, el('h3', { text: 'Routes' }),
       sw('anyExit', 'Leave by any door', "Routes can end at a different door than they start, whichever makes the walk shortest. Handy if you park between doors. You can still change it for each order.", () => { if (state.map && !state.order.result) state.order.end = settings.anyExit ? 'any' : 'auto'; }),
       sw('learnSections', 'Learn section counts from orders', "When an order has a higher section number than an aisle is thought to have, that aisle's count goes up to match. It never goes down. End caps (sections 100 and up) are ignored, and a big jump waits for a second order to confirm it.", () => { if (state.order.result) reroute(); }),
+      sw('weighTogether', 'Weigh produce together', "Items Spark prices by the pound ($0.50/lb) are picked up first, then weighed together in one trip to the scale. Mark the scales in Maps, under Doors. You can still change it for each order, and tap Weigh on an item in the list to change it for that product.", () => setWeighTogether(settings.weighTogether)),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake),
       sw('buzz', 'Buzz when you check an item off', 'A short vibration on phones that have one.')),
@@ -5348,7 +5443,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.4.0';
 loadSettings();
 state.order = blankOrder();
 {
