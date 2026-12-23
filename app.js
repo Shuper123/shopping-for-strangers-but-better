@@ -2955,8 +2955,12 @@ const sideNames = (pts, word) => {
 const nameKey = s => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 function weighOf(it) {
   if (typeof it.weigh === 'boolean') return it.weigh;
-  const w = (settings.weighNames || {})[nameKey(it.name)];
-  return typeof w === 'boolean' ? w : !!it.perLb && !it.cold;                // per pound, and not meat or deli (those come weighed)
+  const k = nameKey(it.name), w = (settings.weighNames || {})[k];
+  if (typeof w === 'boolean') return w;
+  // per pound, and not meat or deli (those come weighed). Two customers' bananas are the same product: if the reader
+  // caught "/lb" under one of them, both get weighed.
+  const lb = it.perLb || (!!k && state.order.items.some(x => x.perLb && nameKey(x.name) === k));
+  return lb && !it.cold;
 }
 const weighs = it => !!settings.weighTogether && weighOf(it);
 function setWeigh(it, v) {                        // your choice for an item, remembered for that product in later orders
@@ -3075,30 +3079,52 @@ async function findRoute({ from = null } = {}) {
     if (after) rank[scaleAt] = needs.length ? Math.max(...needs.map(i => rank[i])) : 1;     // the scale goes with the items it weighs
     const ranked = rank.some(r => r !== rank[0]);
     const usable = checks.map((c, j) => C0 + j).filter(ci => cellOf(ci) >= 0);
-    const solve = rk => {
+    // The best plan for some of the stops (K): from each start in sis, or from a stop already reached (fromStop),
+    // through a checkout if any, out an allowed door. With every stop and the usual starts it uses D as it is.
+    const nonStop = Array.from({ length: D.length - n }, (_, j) => n + j);
+    const plan = (rk, K, sis, fromStop) => {
+      const m = K.length, whole = m === n && fromStop == null;
+      const nodes = whole ? null : [...K, ...(fromStop != null ? [fromStop] : []), ...nonStop];
+      const Dm = whole ? D : nodes.map(a => Float64Array.from(nodes, b => D[a][b]));
+      const to = whole ? (i => i) : (i => nodes.indexOf(i)), back = whole ? (i => i) : (i => nodes[i]);
+      const A = after && K.includes(after.k) ? { k: to(after.k), needs: after.needs.filter(j => K.includes(j)).map(to) } : null;
+      const rkm = rk ? K.map(i => rk[i]) : null;
       let best = null;
-      if (!n) return { seq: [], total: 0, si: 0, ei: null, exit: { cost: 0, door: -1 } };
-      for (let si = 0; si < starts.length; si++) {
-        const s = S0 + si;
+      for (const si of sis) {
+        const s = S0 + si, from = fromStop != null ? fromStop : s;
         if (usable.length) {                           // through a checkout: plan to it, then the shortest way out to an allowed door
           for (const ci of usable) {
-            const r = bestOrder(D, n, s, ci, rk, after);
+            const r = bestOrder(Dm, m, to(from), to(ci), rkm, A), seq = r.seq.map(back);
             for (let k = 0; k < ends.length; k++) {
               const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : (starts[si].kind === 'door' ? s : null);
               if (ei == null) continue;
               const total = r.cost + D[ci][ei];
-              if (!best || total < best.total) best = { ...r, total, si, ei, k, ci, exit: { cost: D[ci][ei], door: -1 }, chain: [s, ...r.seq, ci, ei] };
+              if (!best || total < best.total) best = { ...r, seq, total, si, ei, k, ci, exit: { cost: D[ci][ei], door: -1 }, chain: [from, ...seq, ci, ei] };
             }
           }
           continue;
         }
         for (let k = 0; k < ends.length; k++) {
           const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
-          const r = bestOrder(D, n, s, e, rk, after), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
-          if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex, chain: [s, ...r.seq, e] };
+          const r = bestOrder(Dm, m, to(from), to(e), rkm, A), seq = r.seq.map(back), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
+          if (!best || total < best.total) best = { ...r, seq, total, si, ei, k, exit: ex, chain: [from, ...seq, e] };
         }
       }
       return best;
+    };
+    const solve = rk => {
+      if (!n) return { seq: [], total: 0, si: 0, ei: null, exit: { cost: 0, door: -1 } };
+      const everyStart = starts.map((_, si) => si), L = rk ? [...Array(n).keys()].filter(i => rk[i] === 3) : [];
+      if (!L.length || L.length === n) return plan(rk, [...Array(n).keys()], everyStart, null);
+      // Saved for the end: plan the rest as if those weren't there, then add them after it. Nothing else moves to the
+      // end to ride along with them, so if one turns up sooner (or is out), the rest of the route still makes sense.
+      const head = plan(rk, [...Array(n).keys()].filter(i => rk[i] !== 3), everyStart, null);
+      if (!head) return null;
+      const s = S0 + head.si, last = head.seq[head.seq.length - 1];
+      let pre = 0; [s, ...head.seq].reduce((a, b) => { pre += D[a][b]; return b; });
+      const tail = plan(rk, L, [head.si], last);
+      if (!tail) return null;
+      return { ...tail, seq: [...head.seq, ...tail.seq], cost: pre + tail.cost, total: pre + tail.total, chain: [s, ...head.seq, ...tail.chain.slice(1)] };
     };
     let best = solve(rank);
     if (multi.length && best && n) {          // at a table, the side that suits the stops either side; then the order again with those sides
@@ -5443,7 +5469,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.4.1';
 loadSettings();
 state.order = blankOrder();
 {
