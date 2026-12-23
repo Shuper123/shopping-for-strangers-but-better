@@ -104,7 +104,7 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false, weighTogether: true, weighNames: {} };
+const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false, weighTogether: true, weighNames: {}, produceLoop: true };
 const buzz = p => { try { if (settings.buzz && navigator.vibrate) navigator.vibrate(p); } catch (e) { /* no vibration here */ } };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
@@ -2867,10 +2867,20 @@ function placeItems(items) {
 
 // Shortest walk through every stop from a start to an end. rank says which stops must come before which:
 // every rank-0 stop, then every rank-1 stop, and so on (do-first, the rest, cold items, do-last). after, if given, is
-// one stop that has to come after some others: the scale, after every item that gets weighed there.
+// one stop that has to come after some others: the scale, after every item that gets weighed there. dir, if given, is
+// one stop walked one way only (the produce stretch: in at its first stop, out at its last), so D is lopsided there.
 // Exact for small orders; otherwise many restarts of 2-opt and or-opt moves that keep the ranks in order.
-function bestOrder(D, n, s, e, rank, after) {
+function bestOrder(D, n, s, e, rank, after, dir = -1) {
   const rk = rank && rank.length === n ? rank : new Array(n).fill(0), d = (a, b) => D[a][b];
+  // turning seq[i..j] round also turns round the steps inside it; only those next to dir change length
+  const flip = (seq, i, j) => {
+    if (dir < 0) return 0;
+    const q = seq.indexOf(dir); let c = 0;
+    if (q < 0) return 0;
+    if (q - 1 >= i && q <= j) c += d(seq[q], seq[q - 1]) - d(seq[q - 1], seq[q]);
+    if (q >= i && q + 1 <= j) c += d(seq[q + 1], seq[q]) - d(seq[q], seq[q + 1]);
+    return c;
+  };
   const cost = seq => { let c = d(s, seq[0]) + d(seq[seq.length - 1], e); for (let i = 1; i < seq.length; i++) c += d(seq[i - 1], seq[i]); return c; };
   const inOrder = seq => { for (let i = 1; i < seq.length; i++) if (rk[seq[i]] < rk[seq[i - 1]]) return false; return true; };
   const A = after && after.needs.length ? after : null, need = new Uint8Array(n);
@@ -2899,7 +2909,7 @@ function bestOrder(D, n, s, e, rank, after) {
       for (let i = 0; i < n - 1; i++) for (let j = i + 1; j < n; j++) {      // reverse seq[i..j], inside one rank
         if (rk[seq[i]] !== rk[seq[j]]) continue;
         if (A) { const at = seq.indexOf(A.k); if (at >= i && at <= j && seq.slice(i, j + 1).some(x => need[x])) continue; }   // would put the scale before an item
-        const delta = d(P(i - 1), P(j)) + d(P(i), P(j + 1)) - d(P(i - 1), P(i)) - d(P(j), P(j + 1));
+        const delta = d(P(i - 1), P(j)) + d(P(i), P(j + 1)) - d(P(i - 1), P(i)) - d(P(j), P(j + 1)) + flip(seq, i, j);
         if (delta < -1e-6) { seq.splice(i, j - i + 1, ...seq.slice(i, j + 1).reverse()); changed = true; }
       }
       for (let L = 1; L <= 3; L++) for (let i = 0; i + L <= n; i++) {          // move seq[i..i+L-1] elsewhere, either way round
@@ -2910,7 +2920,7 @@ function bestOrder(D, n, s, e, rank, after) {
         const gain = d(a, f) + d(l, b) - d(a, b);                               // taking the piece out
         const rest = [...seq.slice(0, i), ...seq.slice(i + L)], R = k => k < 0 ? s : k >= rest.length ? e : rest[k];
         const touch = A && seq.slice(i, i + L).some(x => x === A.k || need[x]), piece = seq.slice(i, i + L);
-        let bestD = -1e-6, bestK = -1, bestRev = false;
+        let bestD = -1e-6, bestK = -1, bestRev = false; const inner = L > 1 ? flip(seq, i, i + L - 1) : 0;
         for (let k = 0; k <= rest.length; k++) {                                 // put it back between R(k-1) and R(k)
           const x = R(k - 1), y = R(k);
           if ((k > 0 && rk[x] > r0) || (k < rest.length && rk[y] < r0)) continue;
@@ -2918,7 +2928,7 @@ function bestOrder(D, n, s, e, rank, after) {
           for (const rev of [false, true]) {
             if (k === i && !rev) continue;
             if (touch && !valid([...rest.slice(0, k), ...(rev ? [...piece].reverse() : piece), ...rest.slice(k)])) continue;
-            const add = rev ? d(x, l) + d(f, y) - base : d(x, f) + d(l, y) - base;
+            const add = rev ? d(x, l) + d(f, y) - base + inner : d(x, f) + d(l, y) - base;
             if (add - gain < bestD) { bestD = add - gain; bestK = k; bestRev = rev; }
           }
         }
@@ -3079,22 +3089,41 @@ async function findRoute({ from = null } = {}) {
     if (after) rank[scaleAt] = needs.length ? Math.max(...needs.map(i => rank[i])) : 1;     // the scale goes with the items it weighs
     const ranked = rank.some(r => r !== rank[0]);
     const usable = checks.map((c, j) => C0 + j).filter(ci => cellOf(ci) >= 0);
+    // Produce in order (Settings): the produce tables (AP) by number, AP1, AP2, AP3..., then the produce wall (A1), as one
+    // stretch of the walk with nothing else in between, and the weighing after it. The route still picks where the
+    // stretch goes and which way round A1 is shorter. Items saved for the end or done first stay out of it.
+    const apNo = st => { const m2 = /^AP(\d+)$/.exec(st.table || '') || /^AP(\d+)$/.exec(st.items.map(p => p.it.code).filter(c => /^AP\d+$/.test(c || '')).sort((a, b) => a.slice(2) - b.slice(2))[0] || ''); return m2 ? +m2[1] : 999; };
+    const minSec = st => Math.min(...st.items.map(p => +p.it.sec || 0));
+    const produce = settings.produceLoop && !isSams() ? stops.map((st, i) => i).filter(i => stops[i].kind !== 'scale' && rank[i] !== 0 && rank[i] !== 3 && stops[i].items.every(p => /^(AP\d+|A1)$/.test(p.it.code || ''))) : [];
+    const loopAp = produce.filter(i => stops[i].items.some(p => /^AP/.test(p.it.code))).sort((a, b) => apNo(stops[a]) - apNo(stops[b]) || minSec(stops[a]) - minSec(stops[b]));
+    const loopA1 = produce.filter(i => !loopAp.includes(i)).sort((a, b) => minSec(stops[a]) - minSec(stops[b]));
+    const loop = loopAp.length && loopAp.length + loopA1.length >= 2 ? [...loopAp, ...loopA1] : null;
+    const loopNow = () => {                        // A1 either way round, whichever is shorter from the last table
+      if (!loopA1.length) return loopAp;
+      const back = [...loopA1].reverse(), len = a1 => a1.reduce((c, x, k) => c + D[k ? a1[k - 1] : loopAp[loopAp.length - 1]][x], 0);
+      return [...loopAp, ...(len(back) < len(loopA1) ? back : loopA1)];
+    };
     // The best plan for some of the stops (K): from each start in sis, or from a stop already reached (fromStop),
     // through a checkout if any, out an allowed door. With every stop and the usual starts it uses D as it is.
     const nonStop = Array.from({ length: D.length - n }, (_, j) => n + j);
     const plan = (rk, K, sis, fromStop) => {
-      const m = K.length, whole = m === n && fromStop == null;
-      const nodes = whole ? null : [...K, ...(fromStop != null ? [fromStop] : []), ...nonStop];
-      const Dm = whole ? D : nodes.map(a => Float64Array.from(nodes, b => D[a][b]));
-      const to = whole ? (i => i) : (i => nodes.indexOf(i)), back = whole ? (i => i) : (i => nodes[i]);
-      const A = after && K.includes(after.k) ? { k: to(after.k), needs: after.needs.filter(j => K.includes(j)).map(to) } : null;
-      const rkm = rk ? K.map(i => rk[i]) : null;
+      // the produce stretch is one place in the plan (-1 below): in at its first stop, out at its last
+      const blk = loop && loop.every(i => K.includes(i)) ? loopNow() : null, first = blk && blk[0], last = blk && blk[blk.length - 1];
+      const K2 = blk ? [...K.filter(i => !blk.includes(i)), -1] : K, m = K2.length, whole = !blk && m === n && fromStop == null;
+      const nodes = whole ? null : [...K2, ...(fromStop != null ? [fromStop] : []), ...nonStop];
+      const dd = (a, b) => a === -1 ? (b === -1 ? 0 : D[last][b]) : b === -1 ? D[a][first] : D[a][b];
+      const Dm = whole ? D : nodes.map(a => Float64Array.from(nodes, b => dd(a, b)));
+      const inner = blk ? blk.slice(1).reduce((c, x, k) => c + D[blk[k]][x], 0) : 0, dir = blk ? m - 1 : -1;
+      const to = whole ? (i => i) : (i => nodes.indexOf(blk && blk.includes(i) ? -1 : i)), back = whole ? (i => [i]) : (i => nodes[i] === -1 ? blk : [nodes[i]]);
+      const A = after && K.includes(after.k) ? { k: to(after.k), needs: [...new Set(after.needs.filter(j => K.includes(j)).map(to))] } : null;
+      const rkm = rk ? K2.map(i => i === -1 ? Math.min(...blk.map(x => rk[x])) : rk[i]) : null;
+      const order = (a, b) => { const r = bestOrder(Dm, m, a, b, rkm, A, dir); return { ...r, cost: r.cost + inner, seq: r.seq.flatMap(back) }; };
       let best = null;
       for (const si of sis) {
         const s = S0 + si, from = fromStop != null ? fromStop : s;
         if (usable.length) {                           // through a checkout: plan to it, then the shortest way out to an allowed door
           for (const ci of usable) {
-            const r = bestOrder(Dm, m, to(from), to(ci), rkm, A), seq = r.seq.map(back);
+            const r = order(to(from), to(ci)), seq = r.seq;
             for (let k = 0; k < ends.length; k++) {
               const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : (starts[si].kind === 'door' ? s : null);
               if (ei == null) continue;
@@ -3106,7 +3135,7 @@ async function findRoute({ from = null } = {}) {
         }
         for (let k = 0; k < ends.length; k++) {
           const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
-          const r = bestOrder(Dm, m, to(from), to(e), rkm, A), seq = r.seq.map(back), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
+          const r = order(to(from), to(e)), seq = r.seq, ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
           if (!best || total < best.total) best = { ...r, seq, total, si, ei, k, exit: ex, chain: [from, ...seq, e] };
         }
       }
@@ -3159,6 +3188,7 @@ async function findRoute({ from = null } = {}) {
     let order = best.seq.map(k => stops[k]);
     if (wNow.length && scaleAt < 0) {          // no scale marked: weigh them right after the last one is in the cart
       let at = -1; best.seq.forEach((k, j) => { if (needs.includes(k)) at = j; });
+      if (loop && needs.some(k => loop.includes(k))) best.seq.forEach((k, j) => { if (loop.includes(k) && j > at) at = j; });   // after all of produce
       const here = at >= 0 ? stops[best.seq[at]] : from ? { x: from.x, y: from.y } : order[0] || null;
       if (here) order.splice(at + 1, 0, { kind: 'scale', label: 'Weigh them', items: wNow, x: here.x, y: here.y, cell: -1 });
     }
@@ -3179,7 +3209,7 @@ async function findRoute({ from = null } = {}) {
     if (o.result.startDoor >= 0) o.cameIn = o.result.startDoor;
     const R = o.result, ft = pxPerFoot();
     logEvent('route', { from: from ? 'here' : 'door', stops: R.stops.length - keep.length, kept: keep.length, feet: Math.round(R.total / ft), spark: isFinite(R.app) ? Math.round(R.app / ft) : 0, best: Math.round(R.free / ft),
-      start: R.startName, end: R.endName, cold: !!o.cold, ...(wNow.length ? { weigh: wNow.length, scale: scaleAt >= 0 ? 'scale' : 'in place' } : {}), opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp(),
+      start: R.startName, end: R.endName, cold: !!o.cold, ...(loop ? { produce: loop.length } : {}), ...(wNow.length ? { weigh: wNow.length, scale: scaleAt >= 0 ? 'scale' : 'in place' } : {}), opts: o.start + '/' + o.end, unplaced: R.unplaced.length, order: R.stops.map(st => st.items.map(p => p.it.id)), app: APP_VERSION, map: mapStamp(),
       ...(usesChecks() ? { checkout: R.checkout, checksOpen: R.checksOpen, checkAt: clock(R.checkAt), closedNow: o.closedChecks || [] } : {}) });
   } catch (e) { o.busy = ''; o.note = 'Could not work out a route: ' + (e && e.message || e); }
   renderPanel(); draw();
@@ -3931,6 +3961,8 @@ function panelShop() {
     (() => { const wN = o.items.filter(weighOf).length, noScale = !isSams() && !(m.scales || []).length;
       return el('label', { cls: 'switch' }, el('span', {}, 'Weigh produce together', el('small', { text: wN ? `${wN} item${wN === 1 ? '' : 's'} priced by the pound: Got it puts each in the cart, then you weigh them all in one go${noScale ? ', right after the last one. Mark the scale in Maps, under Doors, and the route plans the walk to it.' : ' at the scale.'}` : 'No items priced by the pound in this order.' })),
         el('input', { type: 'checkbox', role: 'switch', checked: settings.weighTogether ? true : undefined, on: { change: e => { setWeighTogether(e.target.checked); logEvent('weighmode', { on: e.target.checked }); changed(); } } })); })(),
+    isSams() ? null : el('label', { cls: 'switch' }, el('span', {}, 'Produce in order', el('small', { text: 'The produce tables by number (AP1, AP2, AP3…), then A1, in one go with nothing else in between. Weighing comes after.' })),
+      el('input', { type: 'checkbox', role: 'switch', checked: settings.produceLoop ? true : undefined, on: { change: e => { settings.produceLoop = e.target.checked; saveSettings(); logEvent('producemode', { on: e.target.checked }); changed(); } } })),
     el('h3', { text: 'Start at' }),
     el('div', { cls: 'chips' }, chip(o.start === 'auto', m.doors.length > 1 ? 'Best door' : doorNames[0] || 'Door', () => { o.start = 'auto'; changed(); }),
       ...(m.doors.length > 1 ? m.doors.map((_, k) => chip(o.start === 'door:' + k, doorNames[k], () => { o.start = 'door:' + k; changed(); })) : [])),
@@ -5390,6 +5422,7 @@ function pageHelp() {
         li(b('Save for the end '), "is for an item you can't get right now: someone has to bring it down, or it's behind a pallet. Tap ⋯ in the bar (or More on its stop), then Save for the end. It becomes the last stop and the rest is planned again from where you are. Do first does the opposite for a stop."),
         li(b('Mark for review '), "is for an item the app got wrong: the wrong spot, or a route that sent you back and forth. Tap ⋯, then Mark for review, and keep shopping; the route doesn't change. When you tap Done, each marked item comes up with what the app did, a place to say what was wrong, and fixes for the map: which end of the aisle is section 1, painting a display on its own, or tapping where it really was."),
         li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed, and only the app maker sees it. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
+        li(b('Produce in order: '), 'At Walmart, the produce tables are done by number (AP1 with AP2, then AP3, AP5…), then the A1 wall, in one go with nothing else in between, and the per-pound items are weighed after that. The route still picks when to do produce and which way along A1 is shorter. Turn it off in Route options or Settings to let the route mix produce in with everything else.'),
         li(b('Weigh produce together: '), "Items Spark prices by the pound (it shows $0.50/lb under them) are weighed at the produce scale. Instead of walking to the scale after each one, Got it puts it in the cart, its tag counts them (Weigh 2/4), and once the last is in, the route goes to the scale: Weighed checks each off in turn. With no scale marked in Doors, you weigh them right after the last one. To change which items get weighed, tap Weigh on an item in the list; that product is remembered. Turn it off in Route options or Settings."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name. If the map has self-checkout areas, Self-checkout closed right now lets you tap one that is closed today, and the route plans around it.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
@@ -5427,6 +5460,7 @@ function openSettings() {
     el('section', {}, el('h3', { text: 'Routes' }),
       sw('anyExit', 'Leave by any door', "Routes can end at a different door than they start, whichever makes the walk shortest. Handy if you park between doors. You can still change it for each order.", () => { if (state.map && !state.order.result) state.order.end = settings.anyExit ? 'any' : 'auto'; }),
       sw('learnSections', 'Learn section counts from orders', "When an order has a higher section number than an aisle is thought to have, that aisle's count goes up to match. It never goes down. End caps (sections 100 and up) are ignored, and a big jump waits for a second order to confirm it.", () => { if (state.order.result) reroute(); }),
+      sw('produceLoop', 'Produce in order', 'Walmart produce tables are done by number (AP1, AP2, AP3…), then the A1 wall, in one go with nothing else in between, and items priced by the pound are weighed after. The route still picks when to do produce and which way round A1 is shorter.'),
       sw('weighTogether', 'Weigh produce together', "Items Spark prices by the pound ($0.50/lb) are picked up first, then weighed together in one trip to the scale. Mark the scales in Maps, under Doors. You can still change it for each order, and tap Weigh on an item in the list to change it for that product.", () => setWeighTogether(settings.weighTogether)),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake),
@@ -5469,7 +5503,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.5.0';
 loadSettings();
 state.order = blankOrder();
 {
