@@ -31,7 +31,7 @@ const state = {
   order: null,
 };
 function blankMarks() {
-  return { kind: '', codes: [], review: [], doors: [], checkouts: [], checkHours: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {}, fill: blankFill() };
+  return { kind: '', codes: [], review: [], doors: [], checkouts: [], checkHours: [], pickup: null, fixes: {}, blocks: [], blocksV: BLOCKS_V, blocksSig: '', turn: {}, shelfFix: {}, zones: { cell: 36, cells: {} }, lines: {}, zoneStart: {}, notAisles: [], secCount: {}, secSeen: {}, secPending: {}, backs: {}, tables: {}, fill: blankFill() };
 }
 
 // ---------- small helpers ----------
@@ -1348,7 +1348,7 @@ function render() {
   }
   if (st === 'sections') {
     for (const b of state.marks.blocks) {
-      if (!b.start) continue;
+      if (!b.start || isTable(b.prefix)) continue;      // a table's old answer isn't used
       const sel = b.id === state.sel.block;
       if (!sel && !state.showDots) continue;            // the Dots button hides all but the group you're on
       const rs = b.shelves ? Object.values(b.shelves) : [blockRect(b)].filter(Boolean);
@@ -2604,10 +2604,12 @@ function snapCell(G, x, y) {                      // nearest walkable cell to a 
   return -1;
 }
 // Walking distances from one cell to a set of cells (8 directions, no cutting corners past shelves).
+let heapBuf = null;                               // one heap kept between runs: a route can take dozens of them
 function walkFrom(G, src, targets) {
   const { gw, gh, ok, C } = G, N = gw * gh, dist = new Float64Array(N).fill(Infinity);
   const left = new Set(targets); let remaining = left.size;
-  const hk = new Int32Array(N * 8 + 8), hv = new Float64Array(N * 8 + 8); let hn = 0;   // room for every way into every cell
+  if (!heapBuf || heapBuf.k.length < N * 8 + 8) heapBuf = { k: new Int32Array(N * 8 + 8), v: new Float64Array(N * 8 + 8) };
+  const hk = heapBuf.k, hv = heapBuf.v; let hn = 0;   // room for every way into every cell
   const push = (i, v) => { let k = hn++; while (k > 0) { const p = (k - 1) >> 1; if (hv[p] <= v) break; hk[k] = hk[p]; hv[k] = hv[p]; k = p; } hk[k] = i; hv[k] = v; };
   const pop = () => { const top = hk[0], v = hv[--hn], i = hk[hn]; let k = 0; for (;;) { let c = 2 * k + 1; if (c >= hn) break; if (c + 1 < hn && hv[c + 1] < hv[c]) c++; if (hv[c] >= v) break; hk[k] = hk[c]; hv[k] = hv[c]; k = c; } hk[k] = i; hv[k] = v; return top; };
   dist[src] = 0; push(src, 0);
@@ -2677,6 +2679,72 @@ function samsSpot(L, code, sec) {
   if (prev && far <= 3) return { pt: [end.x + (end.x - prev.x) * far, end.y + (end.y - prev.y) * far], how: '' };
   return { pt: [end.x, end.y], how: far <= 1 ? '' : `${code}-${sec}'s label wasn't read, so it's at ${code}-${end.k}, the nearest one that was` };
 }
+// Produce tables and pallets (AP, AC by default): which side or end an item is on follows no rule you can count on, so
+// each table is one place, worked from whichever side the walk reaches first. Sections can switch a kind back.
+const TABLE_KINDS = ['AP', 'AC'];
+function isTable(p) {
+  if (!p || isSams()) return false;
+  const t = state.marks.tables || {};
+  return p in t ? !!t[p] : TABLE_KINDS.includes(p);
+}
+// A table's outline (its middle, long direction, length and width, for drawing) and spots to stand at all round it:
+// the floor right beside it, about 6 feet apart, reached without crossing another fixture
+function tableInfo(r) {
+  const G = getWalkGrid(), key = r.map(v => Math.round(v)).join(',');
+  if (!G.tables) G.tables = new Map();
+  if (G.tables.has(key)) return G.tables.get(key);
+  isShelf(0, 0);
+  const { d, w: W, h: Hm } = mapPix, x0 = Math.max(0, Math.floor(r[0])), y0 = Math.max(0, Math.floor(r[1])), x1 = Math.min(W, Math.ceil(r[2])), y1 = Math.min(Hm, Math.ceil(r[3]));
+  const bw = Math.max(0, x1 - x0), bh = Math.max(0, y1 - y0), on = new Uint8Array(bw * bh), lab = new Int32Array(bw * bh);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const p = ((y0 + y) * W + x0 + x) * 4, v = (d[p] + d[p + 1] + d[p + 2]) / 3;
+    if (v >= 205 && v <= 236 && Math.max(d[p], d[p + 1], d[p + 2]) - Math.min(d[p], d[p + 1], d[p + 2]) < 12) on[y * bw + x] = 1;
+  }
+  let top = 0, topN = 0, id = 0;                  // the biggest piece of shelf inside its box is the table
+  for (let s0 = 0; s0 < on.length; s0++) {
+    if (!on[s0] || lab[s0]) continue;
+    const st = [s0]; lab[s0] = ++id; let n = 0;
+    while (st.length) { const i = st.pop(), x = i % bw; n++; for (const j of [x > 0 ? i - 1 : -1, x < bw - 1 ? i + 1 : -1, i - bw, i + bw]) if (j >= 0 && j < on.length && on[j] && !lab[j]) { lab[j] = id; st.push(j); } }
+    if (n > topN) { topN = n; top = id; }
+  }
+  let c = [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2], u = [1, 0], len = r[2] - r[0], wid = r[3] - r[1];
+  const { C, gw, gh, ok, blocked } = G, under = new Set();
+  if (topN >= 20) {
+    let sx = 0, sy = 0;
+    for (let i = 0; i < lab.length; i++) if (lab[i] === top) { const x = x0 + i % bw, y = y0 + Math.floor(i / bw); sx += x; sy += y; under.add(Math.floor(y / C) * gw + Math.floor(x / C)); }
+    c = [sx / topN, sy / topN];
+    let xx = 0, yy = 0, xy = 0;
+    for (let i = 0; i < lab.length; i++) if (lab[i] === top) { const dx = x0 + i % bw - c[0], dy = y0 + Math.floor(i / bw) - c[1]; xx += dx * dx; yy += dy * dy; xy += dx * dy; }
+    const a = 0.5 * Math.atan2(2 * xy, xx - yy); u = [Math.cos(a), Math.sin(a)];
+    let lo = Infinity, hi = -Infinity, lo2 = Infinity, hi2 = -Infinity;
+    for (let i = 0; i < lab.length; i++) if (lab[i] === top) { const dx = x0 + i % bw - c[0], dy = y0 + Math.floor(i / bw) - c[1], p1 = dx * u[0] + dy * u[1], p2 = -dx * u[1] + dy * u[0]; if (p1 < lo) lo = p1; if (p1 > hi) hi = p1; if (p2 < lo2) lo2 = p2; if (p2 > hi2) hi2 = p2; }
+    c = [c[0] + u[0] * (lo + hi) / 2 - u[1] * (lo2 + hi2) / 2, c[1] + u[1] * (lo + hi) / 2 + u[0] * (lo2 + hi2) / 2]; len = hi - lo; wid = hi2 - lo2;
+  }
+  // outward from the table a cell at a time (8 ways), through open floor only, up to 6 cells (30 map pixels)
+  const far = new Map([...under].map(i => [i, 0])), q = [...under];
+  for (let t = 0; t < q.length; t++) {
+    const i = q[t], k = far.get(i); if (k >= 6) continue;
+    const x = i % gw, y = (i - x) / gw;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy, j = ny * gw + nx;
+      if ((!dx && !dy) || nx < 0 || ny < 0 || nx >= gw || ny >= gh || far.has(j) || blocked[j]) continue;
+      far.set(j, k + 1); q.push(j);
+    }
+  }
+  const floor = [...far].filter(([i]) => ok[i]), dmin = Math.min(...floor.map(f => f[1])), band = floor.filter(f => f[1] <= dmin + 1).map(f => f[0]).sort((a, b) => a - b);
+  const gap = Math.max(4, 6 * pxPerFoot() / C), xy2 = i => [i % gw, Math.floor(i / gw)], spots = [];
+  if (band.length) {
+    const near = new Float64Array(band.length).fill(Infinity);
+    for (let next = band[0]; next >= 0 && spots.length < 16;) {     // each new spot as far as can be from those already taken
+      spots.push(next); const [ax, ay] = xy2(next); let bi = -1, bd = gap;
+      band.forEach((b, k) => { const [bx, by] = xy2(b); near[k] = Math.min(near[k], Math.hypot(bx - ax, by - ay)); if (near[k] >= bd) { bd = near[k]; bi = k; } });
+      next = bi >= 0 ? band[bi] : -1;
+    }
+  }
+  const out = { c, u, len, wid, spots };
+  G.tables.set(key, out);
+  return out;
+}
 // Where to stand for each item: beside the right face of its shelf, at its section.
 function placeItems(items) {
   const m = state.marks, G = getWalkGrid(), sams = isSams(), labels = sams ? samsLabels() : null;
@@ -2690,7 +2758,7 @@ function placeItems(items) {
   const out = [];
   for (const it of items) {
     const code = fixCode(it.code), p = pre(code), n = num(code), learned = validCode(code) && m.fixes && m.fixes[code + '|' + it.sec];
-    let pt = null, how = '', why = '', geo = null;      // geo: the shelf or strip it's on, which end is section 1 and how wide a section is (for the glimpse)
+    let pt = null, how = '', why = '', geo = null, table = null;      // geo: the shelf or strip it's on, which end is section 1 and how wide a section is (for the glimpse)
     if (!code && it.guess) { pt = it.guess; how = 'your best guess: Spark has no location for it'; }
     else if (learned) { pt = learned; how = 'where you found it before'; }
     else if (!code || !p) why = 'No aisle';
@@ -2699,7 +2767,11 @@ function placeItems(items) {
     else if (sams) { const r = samsSpot(labels, code, it.sec); if (r.pt) { pt = r.pt; how = r.how; } else why = `${code} isn't on this map`; }
     else {
       const shelfCode = keyOf(code, p, n), r = byCode.get(shelfCode), b = blockOf.get(shelfCode), own = shelfCode === code && n % 2 === 0;
-      if (r && b && (b.axis === 'h' || b.axis === 'v' || b.start)) {
+      if (r && isTable(p)) {                  // a produce table or pallet: anywhere round it, the route picks the side
+        const t = tableInfo(r);
+        pt = t.c; table = shelfCode;
+        geo = { r, table: { c: t.c, u: t.u, len: t.len, wid: t.wid } };
+      } else if (r && b && (b.axis === 'h' || b.axis === 'v' || b.start)) {
         const H = b.axis === 'h' || (b.axis !== 'v' && (b.start === 'left' || b.start === 'right')), short = groupLen(b) < askMin;
         // odd faces the shelf below it in number, even the one above; with no neighbour, the side with more floor
         const other = n % 2 ? [p + (n - 2), -1, p + (n + 2), 1] : [p + (n + 1), -1, p + (n - 3), 1];
@@ -2776,7 +2848,7 @@ function placeItems(items) {
     }
     const cell = pt ? snapCell(G, pt[0], pt[1]) : -1;
     if (pt && cell < 0) why = 'No floor near it';
-    out.push({ it, code, x: pt && pt[0], y: pt && pt[1], cell: why ? -1 : cell, how, why, geo });
+    out.push({ it, code, x: pt && pt[0], y: pt && pt[1], cell: why ? -1 : cell, how, why, geo, ...(table ? { table } : {}) });
   }
   return out;
 }
@@ -2887,10 +2959,12 @@ async function findRoute({ from = null } = {}) {
     const keep = from && prev ? prev.stops.filter(stopDone) : [];
     const keptIds = new Set(keep.flatMap(st => st.items.map(p => p.it.id)));
     const stops = [];
-    for (const p of placed) {                 // items a step or two apart are one stop
+    for (const p of placed) {                 // items a step or two apart are one stop, and so are the items on one table
       if (p.cell < 0 || keptIds.has(p.it.id) || (from && o.done[p.it.id])) continue;
-      const pin = o.pins[p.it.id] || '', st = stops.find(x => Math.abs(x.x - p.x) <= 20 && Math.abs(x.y - p.y) <= 20 && (o.pins[x.items[0].it.id] || '') === pin);   // an item saved for the end gets a stop of its own
-      if (st) st.items.push(p); else stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p] });
+      const pin = o.pins[p.it.id] || '', samePin = x => (o.pins[x.items[0].it.id] || '') === pin;   // an item saved for the end gets a stop of its own
+      const st = p.table ? stops.find(x => x.table === p.table && samePin(x)) : stops.find(x => !x.table && Math.abs(x.x - p.x) <= 20 && Math.abs(x.y - p.y) <= 20 && samePin(x));
+      if (st) st.items.push(p);
+      else { const sp = p.table ? tableInfo(p.geo.r).spots : []; stops.push({ x: p.x, y: p.y, cell: p.cell, items: [p], ...(p.table ? { table: p.table } : {}), ...(sp.length ? { cands: sp } : {}) }); }
     }
     if (!stops.length && !keep.length) { o.busy = ''; o.note = 'None of the items could be placed on this map.'; renderPanel(); return; }
     const doorNames = sideNames(m.doors, 'door'), doorEnd = k => ({ pt: m.doors[k], name: 'the ' + doorNames[k].toLowerCase(), kind: 'door', k });
@@ -2910,18 +2984,38 @@ async function findRoute({ from = null } = {}) {
     const when = checkoutTime(), openK = usesChecks() ? openChecks(when) : [];
     const checks = openK.map(k => { const r0 = m.checkouts[k]; return { k, pt: [(r0[0] + r0[2]) / 2, (r0[1] + r0[3]) / 2] }; });
     const n = stops.length, S0 = n, E0 = S0 + starts.length, realEnds = ends.filter(x => x.pt), X0 = E0 + realEnds.length, C0 = X0;
-    const cells = [...stops.map(x => x.cell), ...starts.map(x => snapCell(G, x.pt[0], x.pt[1])), ...realEnds.map(x => snapCell(G, x.pt[0], x.pt[1])), ...checks.map(x => snapCell(G, x.pt[0], x.pt[1]))];
-    const D = cells.map(() => new Float64Array(cells.length));
-    for (let i = 0; i < cells.length; i++) {
-      o.busy = `Measuring walking distances (${i + 1} of ${cells.length})`; renderBusy(); if (i % 3 === 0) await tick();
-      const dist = cells[i] >= 0 ? walkFrom(G, cells[i], cells.filter(c => c >= 0)) : null;
-      for (let j = 0; j < cells.length; j++) D[i][j] = dist && cells[j] >= 0 ? dist[cells[j]] : Infinity;
+    // the spots each place can be reached at: one for most, several round a table (the route picks one of those)
+    const spotsOf = [...stops.map(x => x.cands || [x.cell]), ...[...starts, ...realEnds, ...checks].map(x => [snapCell(G, x.pt[0], x.pt[1])])];
+    const flat = [], idx = spotsOf.map(cs => cs.map(c => flat.push(c) - 1)), K = flat.length, all = flat.filter(c => c >= 0);
+    const M = flat.map(() => new Float64Array(K).fill(Infinity)), multi = spotsOf.map((cs, i) => cs.length > 1 ? i : -1).filter(i => i >= 0);
+    let run = 0;
+    for (let i = 0; i < spotsOf.length; i++) {
+      // from a single spot, everywhere; from each spot round a table, just the spots round the other tables
+      const others = idx[i].length > 1 ? multi.filter(j => j !== i).flatMap(j => idx[j]) : null;
+      for (const a of idx[i]) {
+        o.busy = `Measuring walking distances (${++run} of ${K})`; renderBusy(); if (run % 3 === 1) await tick();
+        M[a][a] = 0;
+        if (flat[a] < 0 || (others && !others.length)) continue;
+        const dist = walkFrom(G, flat[a], others ? others.map(b => flat[b]) : all);
+        for (const b of others || flat.keys()) if (flat[b] >= 0) M[a][b] = dist[flat[b]];
+      }
     }
-    for (let i = 0; i < cells.length; i++) for (let j = 0; j < i; j++) { const v = Math.min(D[i][j], D[j][i]); D[i][j] = D[j][i] = v; }
+    for (let a = 0; a < K; a++) for (let b = 0; b < a; b++) { const v = Math.min(M[a][b], M[b][a]); M[a][b] = M[b][a] = v; }
+    const allow = idx.map(x => x.slice()), cellOf = i => flat[allow[i][0]];
+    const mkD = () => allow.map(A => Float64Array.from(allow, B => { let v = Infinity; for (const a of A) for (const b of B) if (M[a][b] < v) v = M[a][b]; return v; }));
+    let D = mkD();
+    // the cheapest spot at each table for a given order of places (start, stops, checkout, door)
+    const viterbi = chain => {
+      let prev = idx[chain[0]].map(a => ({ a, c: 0, back: null }));
+      for (let k = 1; k < chain.length; k++) prev = idx[chain[k]].map(b => { let bp = prev[0], bc = Infinity; for (const q of prev) { const v = q.c + M[q.a][b]; if (v < bc) { bc = v; bp = q; } } return { a: b, c: bc, back: bp }; });
+      const end = prev.reduce((x, y) => y.c < x.c ? y : x), pick = [];
+      for (let q = end; q; q = q.back) pick.push(q.a);
+      return { cost: end.c, pick: pick.reverse() };
+    };
     o.busy = 'Finding the shortest order'; renderBusy(); await tick();
     const exitOf = () => ({ cost: 0, door: -1 });   // every end is a door now, so there is no walk after it
     const rank = stops.map(stopRank), ranked = rank.some(r => r !== rank[0]);
-    const usable = checks.map((c, j) => C0 + j).filter(ci => cells[ci] >= 0);
+    const usable = checks.map((c, j) => C0 + j).filter(ci => cellOf(ci) >= 0);
     const solve = rk => {
       let best = null;
       if (!n) return { seq: [], total: 0, si: 0, ei: null, exit: { cost: 0, door: -1 } };
@@ -2934,7 +3028,7 @@ async function findRoute({ from = null } = {}) {
               const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : (starts[si].kind === 'door' ? s : null);
               if (ei == null) continue;
               const total = r.cost + D[ci][ei];
-              if (!best || total < best.total) best = { ...r, total, si, ei, k, ci, exit: { cost: D[ci][ei], door: -1 } };
+              if (!best || total < best.total) best = { ...r, total, si, ei, k, ci, exit: { cost: D[ci][ei], door: -1 }, chain: [s, ...r.seq, ci, ei] };
             }
           }
           continue;
@@ -2942,12 +3036,28 @@ async function findRoute({ from = null } = {}) {
         for (let k = 0; k < ends.length; k++) {
           const end = ends[k], ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei;
           const r = bestOrder(D, n, s, e, rk), ex = ei == null ? { cost: 0, door: -1 } : exitOf(si, ei), total = r.cost + ex.cost;
-          if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex };
+          if (!best || total < best.total) best = { ...r, total, si, ei, k, exit: ex, chain: [s, ...r.seq, e] };
         }
       }
       return best;
     };
-    const best = solve(rank), free = ranked && n > 1 ? solve(null) : best;
+    let best = solve(rank);
+    if (multi.length && best && n) {          // at a table, the side that suits the stops either side; then the order again with those sides
+      let top = null;
+      for (let round = 0; round < 4; round++) {
+        const v = viterbi(best.chain);
+        if (top && !(v.cost < top.total - 1e-6)) break;
+        top = { ...best, total: v.cost };
+        best.chain.forEach((i, k) => { if (idx[i].length > 1) allow[i] = [v.pick[k]]; });
+        D = mkD(); best = solve(rank);
+      }
+      best = top;
+      for (const i of multi) {                // stand at that spot: the stop's dot and its items' marks go there
+        const c = cellOf(i), x = (c % G.gw + 0.5) * G.C, y = (Math.floor(c / G.gw) + 0.5) * G.C;
+        Object.assign(stops[i], { x, y, cell: c }); for (const p of stops[i].items) { p.x = x; p.y = y; }
+      }
+    }
+    const free = ranked && n > 1 ? solve(null) : best;
     // the same trip in the app's list order, for comparison
     let app = Infinity;
     if (!from && n > 1) {
@@ -2961,7 +3071,7 @@ async function findRoute({ from = null } = {}) {
     }
     o.busy = 'Drawing the route'; renderBusy(); await tick();
     const st0 = starts[best.si], en0 = ends[best.k] || ends[0], en = en0.kind === 'back' && best.ci != null ? st0 : en0;   // through a checkout, "back" is out the door you came in
-    const seqCells = [cells[S0 + best.si], ...best.seq.map(k => cells[k]), ...(best.ci != null ? [cells[best.ci]] : []), ...(best.ei == null ? (n && st0.kind !== 'here' ? [cells[S0 + best.si]] : []) : [cells[best.ei]]), ...(best.exit.door >= 0 && best.ei != null ? [cells[X0 + best.exit.door]] : [])];
+    const seqCells = [cellOf(S0 + best.si), ...best.seq.map(cellOf), ...(best.ci != null ? [cellOf(best.ci)] : []), ...(best.ei == null ? (n && st0.kind !== 'here' ? [cellOf(S0 + best.si)] : []) : [cellOf(best.ei)]), ...(best.exit.door >= 0 && best.ei != null ? [cellOf(X0 + best.exit.door)] : [])];
     const paths = [];
     for (let i = 1; i < seqCells.length; i++) if (seqCells[i - 1] >= 0 && seqCells[i] >= 0) paths.push(walkPath(G, seqCells[i - 1], seqCells[i]));
     const unreachable = best.seq.filter(k => !isFinite(D[S0 + best.si][k]));
@@ -3011,7 +3121,7 @@ function addCodeAt(c, pt) {
 }
 // right after adding an aisle by hand: which end is section 1, if its shelf is long enough to matter
 function askEnd(b, c, after) {
-  if (!b || b.start || groupLen(b) < ASK_LEN * shelfPitch()) { if (after) after(); return; }
+  if (!b || b.start || isTable(b.prefix) || groupLen(b) < ASK_LEN * shelfPitch()) { if (after) after(); return; }
   const body = $('#dialogBody'), dlg = $('#dialog'); body.classList.remove('big');
   const ends = b.axis === 'h' ? [['left', 'Left end'], ['right', 'Right end']] : b.axis === 'v' ? [['top', 'Top end'], ['bottom', 'Bottom end']] : [['left', 'Left'], ['right', 'Right'], ['top', 'Top'], ['bottom', 'Bottom']];
   const done = v => { dlg.classList.remove('on'); if (v) { pushUndo(); b.start = v; scheduleSave(); } if (after) after(); };
@@ -3231,7 +3341,7 @@ function reviewCard(it, f, q) {
   const fixes = [];
   if (ok && state.map) fixes.push(btn('Show on map', () => { window.scrollTo({ top: 0, behavior: 'smooth' }); centerOn(f.at && f.at[0] || q && q.x || 0, f.at && f.at[1] || q && q.y || 0, Math.max(state.view.s, 0.5)); }));
   const sh = ok && !sams ? shelfOf(code) : '', b = sh ? m.blocks.find(x => x.codes.includes(sh)) : null;
-  if (b && (b.start || groupLen(b) >= ASK_LEN * shelfPitch())) {
+  if (b && !isTable(b.prefix) && (b.start || groupLen(b) >= ASK_LEN * shelfPitch())) {
     const label = b.codes.length === 1 ? b.codes[0] : `${b.codes[0]} to ${b.codes[b.codes.length - 1]}`;
     fixes.push(btn(b.start ? `Section 1 of ${sh}: other end?` : `Which end of ${sh} is section 1?`, () => endDialog(`Which end of ${label} is section 1?`, b.axis, b.start,
       v => { pushUndo(); b.start = v; scheduleSave(); did(`${label}: section 1 set to the ${v} end`); })));
@@ -3434,7 +3544,11 @@ function drawGlimpse(c, st, p) {
     g.fillStyle = 'rgba(210,153,34,.22)'; g.strokeStyle = '#b7791f'; g.lineWidth = 2;
     // painted as separate spots: each spot on its own, not the gaps between them
     const boxes = geo.path ? geo.path.segs.map(sg => [scr(sg.box[0], sg.box[1]), scr(sg.box[2], sg.box[3])]) : [[a, z]];
-    for (const [p0, p1] of boxes) { g.fillRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); g.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); }
+    if (geo.table) {                                 // a table as it stands, at an angle if it's turned
+      const t = geo.table, hl = t.len / 2, hw = t.wid / 2;
+      g.beginPath(); [[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]].forEach(([p1, p2], k) => { const q = scr(t.c[0] + t.u[0] * p1 - t.u[1] * p2, t.c[1] + t.u[1] * p1 + t.u[0] * p2); if (k) g.lineTo(q.x, q.y); else g.moveTo(q.x, q.y); });
+      g.closePath(); g.fill(); g.stroke();
+    } else for (const [p0, p1] of boxes) { g.fillRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); g.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y); }
     if (geo.start && geo.w > 0 && geo.cnt > 0) {
       const Hh = geo.H, len = Hh ? geo.r[2] - geo.r[0] : geo.r[3] - geo.r[1], rev = geo.start === 'right' || geo.start === 'bottom';
       const at = t => { if (geo.path) return pathAt(geo.path, t); const u = rev ? len - t : t; return Hh ? [geo.r[0] + u, (geo.r[1] + geo.r[3]) / 2] : [(geo.r[0] + geo.r[2]) / 2, geo.r[1] + u]; };
@@ -4164,7 +4278,7 @@ function secDialog(blocks, title) {
   const rows = [];
   const askMin = ASK_LEN * shelfPitch();
   for (const b of blocks) {
-    if (!b.start && groupLen(b) < askMin) continue;      // small fixtures put their items in the middle; counts don't apply
+    if ((!b.start && groupLen(b) < askMin) || isTable(b.prefix)) continue;      // small fixtures and tables: counts don't apply
     const shelves = b.codes.filter(c => shelfOf(c) === c && secInfo(c));
     if (!shelves.length) continue;
     rows.push(el('b', { cls: 'secgroup', text: shelves.length === 1 ? shelves[0] : `${shelves[0]} to ${shelves[shelves.length - 1]}` }));
@@ -4368,7 +4482,7 @@ function showRect(r, zoom = 0.75) {
 function sectionAsks() {
   const m = state.marks, pitch = shelfPitch(), min = ASK_LEN * pitch;
   const label = cs => cs.length === 1 ? cs[0] : `${cs[0]} to ${cs[cs.length - 1]}`;
-  const shelves = m.blocks.filter(b => groupLen(b) >= min).map(b => ({ kind: 'shelf', id: b.id, b, axis: b.axis === 'h' || b.axis === 'v' ? b.axis : null, name: label(b.codes), n: b.codes.length,
+  const shelves = m.blocks.filter(b => groupLen(b) >= min && !isTable(b.prefix)).map(b => ({ kind: 'shelf', id: b.id, b, axis: b.axis === 'h' || b.axis === 'v' ? b.axis : null, name: label(b.codes), n: b.codes.length,
     get start() { return b.start; }, set start(v) { b.start = v; } }));
   const zones = zoneStrips(pitch).map(zs => ({ kind: 'zone', id: 'zone:' + zs.code, code: zs.code, axis: zs.axis, r: zs.r, name: isNaN(num(zs.code)) ? `${zs.code} displays` : zs.code,
     get start() { return (m.zoneStart || {})[zs.code] || null; },
@@ -4491,7 +4605,7 @@ function panelSections() {
   if (state.map && m.codes.length && (m.blocksV !== BLOCKS_V || m.blocksSig !== blockSig(m.codes))) {   // codes placed or moved since grouping
     try { const r = regroup(); if (r.had) state.regrouped = state.regrouped || r; scheduleSave(); } catch (e) { /* keep the old groups */ }
   }
-  const asks = sectionAsks(), min = ASK_LEN * shelfPitch(), small = m.blocks.filter(b => groupLen(b) < min);
+  const asks = sectionAsks(), min = ASK_LEN * shelfPitch(), small = m.blocks.filter(b => groupLen(b) < min && !isTable(b.prefix));
   const answered = asks.filter(a => a.start).length;
   let cur = asks.find(a => a.id === state.sel.block) || asks.find(a => !a.start) || null;
   if (cur && state.sel.shown !== cur.id) requestAnimationFrame(() => showBlock(cur));
@@ -4528,12 +4642,16 @@ function panelSections() {
         cur.kind === 'shelf' ? el('button', { cls: 'linkbtn', text: 'Sections in these aisles', on: { click: () => secDialog([cur.b], 'Sections in these aisles') } }) : null)));
   } else out.push(el('p', { text: asks.length ? 'Every aisle and display strip has its section 1 end. To change one, open More below and tap it.' : 'No shelf groups found yet. Place more aisle codes first.' }));
   const bulk = (axis, st) => { pushUndo(); let k = 0; for (const a of asks) if (!a.start && a.axis === axis) { a.start = st; k++; } flash(k ? `Set ${k}` : 'Nothing left to set'); state.sel.block = null; state.sel.shown = null; afterChange(); };
-  const extra = [el('p', { cls: 'note', text: "Only aisles and longer fixtures are asked about; small squares, single pallets and small produce tables hold a section or two, so their items go to the middle. Not sure which end? Look up an item from that shelf in the Walmart app: its section number and pin show which end is low." })];
+  const extra = [el('p', { cls: 'note', text: "Only aisles and longer fixtures are asked about; small squares and single pallets hold a section or two, so their items go to the middle, and produce tables and pallets are reached from any side. Not sure which end? Look up an item from that shelf in the Walmart app: its section number and pin show which end is low." })];
   if (asks.some(a => !a.start)) extra.push(el('b', { text: 'Answer all the rest at once' }),
     el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Left-right ones' }), el('button', { cls: 'chip', text: 'Left', on: { click: () => bulk('h', 'left') } }), el('button', { cls: 'chip', text: 'Right', on: { click: () => bulk('h', 'right') } })),
     el('div', { cls: 'row' }, el('span', { cls: 'grow note', text: 'Up-down ones' }), el('button', { cls: 'chip', text: 'Top', on: { click: () => bulk('v', 'top') } }), el('button', { cls: 'chip', text: 'Bottom', on: { click: () => bulk('v', 'bottom') } })));
   extra.push(el('b', { text: 'All of them' }), el('div', { cls: 'chips' }, ...asks.map(a => el('button', { cls: 'chip', 'aria-pressed': String(a === cur), on: { click: () => goTo(a) } },
     a.kind === 'zone' ? a.code + ' displays' : a.b.codes.length === 1 ? a.b.codes[0] : `${a.b.codes[0]}–${a.b.codes[a.b.codes.length - 1]}`, el('span', { cls: 'tag', text: a.start || '?' })))));
+  const kinds = [...new Set(m.blocks.map(b => b.prefix))].filter(k => TABLE_KINDS.includes(k) || k in (m.tables || {}) || m.blocks.every(b => b.prefix !== k || b.axis === 'x')).sort();   // the usual ones, and kinds with no aisle-like shelf (bakery tables)
+  if (kinds.length && !isSams()) extra.push(el('b', { text: 'Tables and pallets' }),
+    el('p', { cls: 'note', text: "On these, which side or end an item is on follows no rule, so each one is a single stop and the route reaches it from whichever side is closest. Untick a kind to place its items by section, like an aisle." }),
+    el('div', { cls: 'chips' }, ...kinds.map(k => el('button', { cls: 'chip', 'aria-pressed': String(isTable(k)), text: k, on: { click: () => { pushUndo(); m.tables = { ...(m.tables || {}), [k]: !isTable(k) }; if (m.tables[k] === TABLE_KINDS.includes(k)) delete m.tables[k]; afterChange(); } } }))));
   if (small.length) {
     const sl = el('ul', { cls: 'list' });
     for (const b of small) {
@@ -4698,6 +4816,7 @@ function serialize(withImage) {
     zones: { cell: m.zones.cell, cells: Object.fromEntries(Object.entries(m.zones.cells).filter(([, s]) => s.size).map(([k, s]) => [k, [...s]])) },
     lines: m.lines, zoneStart: m.zoneStart || {}, notAisles: m.notAisles || [], backs: m.backs || {},
     secCount: m.secCount || {}, secSeen: m.secSeen || {}, secPending: m.secPending || {},
+    ...(m.tables && Object.keys(m.tables).length ? { tables: m.tables } : {}),
     ...(m.fill && (m.fill.pad.some(Boolean) || Object.keys(m.fill.floor).length || Object.keys(m.fill.wall).length || m.fill.ok) ? { fill: m.fill } : {}),
     ...(withImage ? { mapImage: withImage } : {}),
   };
@@ -4721,6 +4840,7 @@ function deserialize(d) {
     backs: Object.fromEntries(Object.entries(d.backs && typeof d.backs === 'object' ? d.backs : {}).filter(([k, v]) => validCode(k) && ['back', 'own', 'none'].includes(v))),
     zoneStart: Object.fromEntries(Object.entries(d.zoneStart || {}).filter(([, v]) => ['left', 'right', 'top', 'bottom'].includes(v)).map(([k, v]) => [String(k), v])),
     secCount: secNums(d.secCount), secSeen: secNums(d.secSeen),
+    tables: Object.fromEntries(Object.entries(d.tables && typeof d.tables === 'object' ? d.tables : {}).filter(([k, v]) => /^[A-Z]{1,3}$/.test(k) && typeof v === 'boolean')),
     fill: (() => { const f = d.fill && typeof d.fill === 'object' ? d.fill : {}, keys = o => Object.fromEntries(Object.keys(o && typeof o === 'object' ? o : {}).filter(k => /^-?\d+,-?\d+$/.test(k)).map(k => [k, 1]));
       return { pad: Array.isArray(f.pad) && f.pad.length === 4 ? f.pad.map(v => Math.max(0, +v || 0)) : [0, 0, 0, 0], cell: +f.cell || 0, color: Array.isArray(f.color) && f.color.length === 3 ? f.color.map(Number) : null, floor: keys(f.floor), wall: keys(f.wall), ok: String(f.ok || '') }; })(),
     secPending: Object.fromEntries(Object.entries(d.secPending || {}).filter(([k, v]) => /^[A-Z]{1,3}\d{1,3}$/.test(k) && v && Number.isInteger(+v.n) && +v.n >= 1 && +v.n < 100).map(([k, v]) => [k, { n: +v.n, order: String(v.order || ''), t: +v.t || 0 }])),
@@ -5117,7 +5237,7 @@ function pageHelp() {
       step(5, 'Doors', ['Tap each entrance you might walk in through; each gets a green ring. Routes start at a door and end at a door, so the walk to checkout is counted too. Tap a door again to remove it.', "Optional, for Walmart maps: box each self-checkout area, and give its hours if it isn't always open. Spark orders are cleared at a self-checkout, so the route plans the walk out past one that's open when you'll get there, and picks the door you start from, the order and the door you leave by to suit. Nothing tells you which checkout to use; the line on the map just goes through it. Walmart doesn't publish these hours, and stores often keep the lanes for Spark and Walmart+ open all day while closing the rest early and late, so set them from what you see."], 'clip-doors', 'Marking two doors'),
       step(6, 'Displays', ["Some items aren't in an aisle. Spark lists them under display codes like GR1 or FT2: pallets and end displays. Each number is its own place in the store. GR1 can be up front while GR2 is next to the AC coolers, so each one has its own color to paint.", 'Pick a code and paint roughly where it stands. If it runs in a row, paint the row as a strip; the next step asks which end is section 1, and each item goes to its own section along it.', 'Every kind shows 1 and 2, because a kind with a 1 usually has a 2. Paint only the ones your store has. If an order shows a higher number, like GR3, it appears in the list too.', 'This step is optional, but an item whose display isn\'t painted shows under Not on the route.'], 'clip-displays', 'Painting GR1 and GR2 in their own spots'),
       el('div', { id: 'help-sections' }),
-      step(7, 'Sections', ["The map shows where each shelf is but not which end its sections count from. The app outlines one shelf at a time; tap the end where section 1 is and it moves to the next. Tiny fixtures are skipped: their items just go to the middle.", "Not sure which end? Look up any item from that shelf in the Walmart app. Its section number and map pin show which end the low numbers are. In a hurry? Answer the rest sets every left-right shelf, or every up-down one, in one tap.", "How many sections a shelf has is estimated from its length, about 4 feet each, and raised when an order shows a higher section. If you've counted them in the store, enter the count under Sections in these aisles."], 'clip-sections', 'Answering which end of each shelf is section 1'),
+      step(7, 'Sections', ["The map shows where each shelf is but not which end its sections count from. The app outlines one shelf at a time; tap the end where section 1 is and it moves to the next. Tiny fixtures are skipped: their items just go to the middle. Produce tables (AP) and pallets like AC are skipped too, since their sections don't say which side an item is on: each is one stop, reached from whichever side is closest. Under More you can switch a kind back to aisle rules.", "Not sure which end? Look up any item from that shelf in the Walmart app. Its section number and map pin show which end the low numbers are. In a hurry? Answer the rest sets every left-right shelf, or every up-down one, in one tap.", "How many sections a shelf has is estimated from its length, about 4 feet each, and raised when an order shows a higher section. If you've counted them in the store, enter the count under Sections in these aisles."], 'clip-sections', 'Answering which end of each shelf is section 1'),
       step(8, 'Finish', 'Check the list. Anything still open has a Fix button. Then tap Shop with this map, and share the map file somewhere safe as a backup.')),
 
     sec('backs', 'Even aisles',
@@ -5228,7 +5348,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.2.1';
+const APP_VERSION = '2.3.0';
 loadSettings();
 state.order = blankOrder();
 {
