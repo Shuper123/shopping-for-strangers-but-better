@@ -3085,12 +3085,11 @@ async function findRoute({ from = null } = {}) {
     };
     o.busy = 'Finding the shortest order'; renderBusy(); await tick();
     const exitOf = () => ({ cost: 0, door: -1 });   // every end is a door now, so there is no walk after it
-    const rank = stops.map(stopRank), after = scaleAt >= 0 ? { k: scaleAt, needs } : null;
-    if (after) rank[scaleAt] = needs.length ? Math.max(...needs.map(i => rank[i])) : 1;     // the scale goes with the items it weighs
+    const rank = stops.map(stopRank), after = null;    // the scale isn't planned with the rest: it goes in after (withScale)
     const ranked = rank.some(r => r !== rank[0]);
     const usable = checks.map((c, j) => C0 + j).filter(ci => cellOf(ci) >= 0);
     // Produce in order (Settings): the produce tables (AP) by number, AP1, AP2, AP3..., then the produce wall (A1), as one
-    // stretch of the walk with nothing else in between, and the weighing after it. The route still picks where the
+    // stretch of the walk with nothing else in between (the weighing can break into it, right after the last item to weigh). The route still picks where the
     // stretch goes and which way round A1 is shorter. Items saved for the end or done first stay out of it.
     const apNo = st => { const m2 = /^AP(\d+)$/.exec(st.table || '') || /^AP(\d+)$/.exec(st.items.map(p => p.it.code).filter(c => /^AP\d+$/.test(c || '')).sort((a, b) => a.slice(2) - b.slice(2))[0] || ''); return m2 ? +m2[1] : 999; };
     const minSec = st => Math.min(...st.items.map(p => +p.it.sec || 0));
@@ -3143,17 +3142,32 @@ async function findRoute({ from = null } = {}) {
     };
     const solve = rk => {
       if (!n) return { seq: [], total: 0, si: 0, ei: null, exit: { cost: 0, door: -1 } };
-      const everyStart = starts.map((_, si) => si), L = rk ? [...Array(n).keys()].filter(i => rk[i] === 3) : [];
-      if (!L.length || L.length === n) return plan(rk, [...Array(n).keys()], everyStart, null);
+      let every = [...Array(n).keys()].filter(i => i !== scaleAt);
+      if (!every.length) every = [scaleAt];          // only the weighing left: plan it like any stop
+      const everyStart = starts.map((_, si) => si), L = rk ? every.filter(i => rk[i] === 3) : [];
+      if (!L.length || L.length === every.length) return plan(rk, every, everyStart, null);
       // Saved for the end: plan the rest as if those weren't there, then add them after it. Nothing else moves to the
       // end to ride along with them, so if one turns up sooner (or is out), the rest of the route still makes sense.
-      const head = plan(rk, [...Array(n).keys()].filter(i => rk[i] !== 3), everyStart, null);
+      const head = plan(rk, every.filter(i => rk[i] !== 3), everyStart, null);
       if (!head) return null;
       const s = S0 + head.si, last = head.seq[head.seq.length - 1];
       let pre = 0; [s, ...head.seq].reduce((a, b) => { pre += D[a][b]; return b; });
       const tail = plan(rk, L, [head.si], last);
       if (!tail) return null;
       return { ...tail, seq: [...head.seq, ...tail.seq], cost: pre + tail.cost, total: pre + tail.total, chain: [s, ...head.seq, ...tail.chain.slice(1)] };
+    };
+    // The scale right after the last item to weigh is in the cart (first, if they all are already). With several scales,
+    // the one that's the smallest step out of the way from there. commit keeps that scale for the route drawn.
+    const withScale = (r, commit) => {
+      if (!r || scaleAt < 0 || r.seq.includes(scaleAt)) return r;
+      let at = -1; r.seq.forEach((k, j) => { if (needs.includes(k)) at = j; });
+      const prev = r.chain[at + 1], next = r.chain[at + 2];
+      const via = a => Math.min(...allow[prev].map(q => M[q][a])) + (next == null ? 0 : Math.min(...allow[next].map(q => M[a][q])));
+      let a = idx[scaleAt][0]; for (const b of idx[scaleAt]) if (via(b) < via(a)) a = b;
+      const extra = via(a) - (next == null ? 0 : D[prev][next]);
+      if (commit) { allow[scaleAt] = [a]; D = mkD(); }
+      const seq = [...r.seq], chain = [...r.chain]; seq.splice(at + 1, 0, scaleAt); chain.splice(at + 2, 0, scaleAt);
+      return { ...r, seq, chain, cost: r.cost + extra, total: r.total + extra };
     };
     let best = solve(rank);
     if (multi.length && best && n) {          // at a table, the side that suits the stops either side; then the order again with those sides
@@ -3171,12 +3185,15 @@ async function findRoute({ from = null } = {}) {
         Object.assign(stops[i], { x, y, cell: c }); if (stops[i].kind !== 'scale') for (const p of stops[i].items) { p.x = x; p.y = y; }
       }
     }
-    const free = ranked && n > 1 ? solve(null) : best;
+    const free0 = ranked && n > 1 ? withScale(solve(null), false) : null;
+    best = withScale(best, true);
+    const free = free0 || best;
+    if (scaleAt >= 0) { const c = cellOf(scaleAt); Object.assign(stops[scaleAt], { x: (c % G.gw + 0.5) * G.C, y: (Math.floor(c / G.gw) + 0.5) * G.C, cell: c }); }
     // the same trip in the app's list order, for comparison
     let app = Infinity;
     if (!from && n > 1) {
       const appSeq = []; for (const p of placed) { const k = stops.findIndex(x => x.items.includes(p)); if (k >= 0 && !appSeq.includes(k)) appSeq.push(k); }
-      if (after) { let last = -1; appSeq.forEach((k, j) => { if (needs.includes(k)) last = j; }); appSeq.splice(last + 1, 0, scaleAt); }   // Spark's order, weighing after the last one
+      if (scaleAt >= 0) { let last = -1; appSeq.forEach((k, j) => { if (needs.includes(k)) last = j; }); appSeq.splice(last + 1, 0, scaleAt); }   // Spark's order, weighing after the last one
       for (let si = 0; si < starts.length; si++) for (const end of ends) {
         const s = S0 + si, ei = end.pt ? E0 + realEnds.indexOf(end) : null, e = ei == null ? s : ei, last = appSeq[appSeq.length - 1];
         let mid = 0; for (let i = 1; i < appSeq.length; i++) mid += D[appSeq[i - 1]][appSeq[i]];
@@ -3188,7 +3205,6 @@ async function findRoute({ from = null } = {}) {
     let order = best.seq.map(k => stops[k]);
     if (wNow.length && scaleAt < 0) {          // no scale marked: weigh them right after the last one is in the cart
       let at = -1; best.seq.forEach((k, j) => { if (needs.includes(k)) at = j; });
-      if (loop && needs.some(k => loop.includes(k))) best.seq.forEach((k, j) => { if (loop.includes(k) && j > at) at = j; });   // after all of produce
       const here = at >= 0 ? stops[best.seq[at]] : from ? { x: from.x, y: from.y } : order[0] || null;
       if (here) order.splice(at + 1, 0, { kind: 'scale', label: 'Weigh them', items: wNow, x: here.x, y: here.y, cell: -1 });
     }
@@ -3961,7 +3977,7 @@ function panelShop() {
     (() => { const wN = o.items.filter(weighOf).length, noScale = !isSams() && !(m.scales || []).length;
       return el('label', { cls: 'switch' }, el('span', {}, 'Weigh produce together', el('small', { text: wN ? `${wN} item${wN === 1 ? '' : 's'} priced by the pound: Got it puts each in the cart, then you weigh them all in one go${noScale ? ', right after the last one. Mark the scale in Maps, under Doors, and the route plans the walk to it.' : ' at the scale.'}` : 'No items priced by the pound in this order.' })),
         el('input', { type: 'checkbox', role: 'switch', checked: settings.weighTogether ? true : undefined, on: { change: e => { setWeighTogether(e.target.checked); logEvent('weighmode', { on: e.target.checked }); changed(); } } })); })(),
-    isSams() ? null : el('label', { cls: 'switch' }, el('span', {}, 'Produce in order', el('small', { text: 'The produce tables by number (AP1, AP2, AP3…), then A1, in one go with nothing else in between. Weighing comes after.' })),
+    isSams() ? null : el('label', { cls: 'switch' }, el('span', {}, 'Produce in order', el('small', { text: 'The produce tables by number (AP1, AP2, AP3…), then A1, in one go with nothing else in between. Per-pound items are weighed as soon as the last of them is in the cart.' })),
       el('input', { type: 'checkbox', role: 'switch', checked: settings.produceLoop ? true : undefined, on: { change: e => { settings.produceLoop = e.target.checked; saveSettings(); logEvent('producemode', { on: e.target.checked }); changed(); } } })),
     el('h3', { text: 'Start at' }),
     el('div', { cls: 'chips' }, chip(o.start === 'auto', m.doors.length > 1 ? 'Best door' : doorNames[0] || 'Door', () => { o.start = 'auto'; changed(); }),
@@ -5422,7 +5438,7 @@ function pageHelp() {
         li(b('Save for the end '), "is for an item you can't get right now: someone has to bring it down, or it's behind a pallet. Tap ⋯ in the bar (or More on its stop), then Save for the end. It becomes the last stop and the rest is planned again from where you are. Do first does the opposite for a stop."),
         li(b('Mark for review '), "is for an item the app got wrong: the wrong spot, or a route that sent you back and forth. Tap ⋯, then Mark for review, and keep shopping; the route doesn't change. When you tap Done, each marked item comes up with what the app did, a place to say what was wrong, and fixes for the map: which end of the aisle is section 1, painting a display on its own, or tapping where it really was."),
         li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed, and only the app maker sees it. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
-        li(b('Produce in order: '), 'At Walmart, the produce tables are done by number (AP1 with AP2, then AP3, AP5…), then the A1 wall, in one go with nothing else in between, and the per-pound items are weighed after that. The route still picks when to do produce and which way along A1 is shorter. Turn it off in Route options or Settings to let the route mix produce in with everything else.'),
+        li(b('Produce in order: '), 'At Walmart, the produce tables are done by number (AP1 with AP2, then AP3, AP5…), then the A1 wall, in one go with nothing else in between. The per-pound items are weighed as soon as the last of them is in the cart, even partway through. The route still picks when to do produce and which way along A1 is shorter. Turn it off in Route options or Settings to let the route mix produce in with everything else.'),
         li(b('Weigh produce together: '), "Items Spark prices by the pound (it shows $0.50/lb under them) are weighed at the produce scale. Instead of walking to the scale after each one, Got it puts it in the cart, its tag counts them (Weigh 2/4), and once the last is in, the route goes to the scale: Weighed checks each off in turn. With no scale marked in Doors, you weigh them right after the last one. To change which items get weighed, tap Weigh on an item in the list; that product is remembered. Turn it off in Route options or Settings."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name. If the map has self-checkout areas, Self-checkout closed right now lets you tap one that is closed today, and the route plans around it.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
@@ -5460,7 +5476,7 @@ function openSettings() {
     el('section', {}, el('h3', { text: 'Routes' }),
       sw('anyExit', 'Leave by any door', "Routes can end at a different door than they start, whichever makes the walk shortest. Handy if you park between doors. You can still change it for each order.", () => { if (state.map && !state.order.result) state.order.end = settings.anyExit ? 'any' : 'auto'; }),
       sw('learnSections', 'Learn section counts from orders', "When an order has a higher section number than an aisle is thought to have, that aisle's count goes up to match. It never goes down. End caps (sections 100 and up) are ignored, and a big jump waits for a second order to confirm it.", () => { if (state.order.result) reroute(); }),
-      sw('produceLoop', 'Produce in order', 'Walmart produce tables are done by number (AP1, AP2, AP3…), then the A1 wall, in one go with nothing else in between, and items priced by the pound are weighed after. The route still picks when to do produce and which way round A1 is shorter.'),
+      sw('produceLoop', 'Produce in order', 'Walmart produce tables are done by number (AP1, AP2, AP3…), then the A1 wall, in one go with nothing else in between, and items priced by the pound are weighed as soon as the last of them is in the cart. The route still picks when to do produce and which way round A1 is shorter.'),
       sw('weighTogether', 'Weigh produce together', "Items Spark prices by the pound ($0.50/lb) are picked up first, then weighed together in one trip to the scale. Mark the scales in Maps, under Doors. You can still change it for each order, and tap Weigh on an item in the list to change it for that product.", () => setWeighTogether(settings.weighTogether)),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake),
@@ -5503,7 +5519,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.5.0';
+const APP_VERSION = '2.5.1';
 loadSettings();
 state.order = blankOrder();
 {
