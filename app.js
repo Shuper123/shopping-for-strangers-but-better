@@ -3090,9 +3090,16 @@ function weighOf(it) {
   const k = nameKey(it.name), w = (settings.weighNames || {})[k];
   if (typeof w === 'boolean') return w;
   // per pound, and not meat or deli (those come weighed). Two customers' bananas are the same product: if the reader
-  // caught "/lb" under one of them, both get weighed.
+  // caught "/lb" under one of them, both get weighed. Spark tags a lot of produce Perishable (zucchini, grapes, berries),
+  // so Cold only rules an item out away from produce: on the tables or the A1 wall, or named Fresh with no aisle.
   const lb = it.perLb || (!!k && state.order.items.some(x => x.perLb && nameKey(x.name) === k));
-  return lb && !it.cold;
+  return lb && (!it.cold || produceLike(it));
+}
+const MEATY = /\b(beef|pork|chicken|turkey|steaks?|roast|ham|sausages?|bacon|salmon|tilapia|cod|fish|shrimp|seafood|deli|lamb|ribs?|chops?|brisket|ground)\b/i;
+function produceLike(it) {
+  const code = fixCode(it.code || '');
+  if (code) return !isSams() && /^(AP\d+|A1)$/.test(code);
+  return /^fresh\s/i.test(it.name || '') && !MEATY.test(it.name || '');
 }
 const weighs = it => !!settings.weighTogether && weighOf(it);
 function setWeigh(it, v) {                        // your choice for an item, remembered for that product in later orders
@@ -5647,7 +5654,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.6.0';
+const APP_VERSION = '2.6.1';
 loadSettings();
 state.order = blankOrder();
 {
@@ -5673,5 +5680,5 @@ if (swOn) {
 }
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { spaceOf, cartPlan, underOf, setUnder, cartCard, checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { weighOf, spaceOf, cartPlan, underOf, setUnder, cartCard, checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
