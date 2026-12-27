@@ -529,3 +529,11 @@ details[open]>summary::after{transform:translateY(2px) rotate(-135deg)}
 .checkrow2{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0;border-top:1px solid var(--line)}
 .checkrow2 .hours{display:flex;align-items:center;gap:6px;font-size:14px}
 .checkrow2 input[type=time]{font:inherit;font-size:15px;padding:4px 6px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.items .in.qty{width:56px}
+.cartplan .cartlist{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+.cartplan .cartlist li{display:flex;align-items:flex-start;gap:8px;line-height:1.35}
+.cartplan .cartlist .letter{margin-top:1px}
+.cartplan .under{margin:8px 0 0;line-height:1.6}
+.cartplan .under .letter{margin:0 2px 0 4px;vertical-align:1px}
+details.cartplan{margin:10px 0}
+details.cartplan>summary{font-size:15px}
