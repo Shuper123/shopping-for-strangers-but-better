@@ -104,7 +104,7 @@ const DB = (() => {
 const newId = () => (self.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '') : Date.now().toString(36) + Math.random().toString(36).slice(2)).slice(0, 20);
 let persistAsked = false;
 function askPersist() { if (persistAsked) return; persistAsked = true; try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { /* the browser decides */ } }
-const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false, weighTogether: true, weighNames: {}, produceLoop: true };
+const settings = { coldLast: true, anyExit: false, learnSections: true, awake: true, buzz: true, theme: 'auto', glimpse: false, weighTogether: true, weighNames: {}, produceLoop: true, cartPlan: true, underNames: {} };
 const buzz = p => { try { if (settings.buzz && navigator.vibrate) navigator.vibrate(p); } catch (e) { /* no vibration here */ } };
 function loadSettings() { try { Object.assign(settings, JSON.parse(localStorage.getItem('sfs-settings') || '{}')); } catch (e) { /* defaults */ } applyTheme(); }
 function saveSettings() { try { localStorage.setItem('sfs-settings', JSON.stringify(settings)); } catch (e) { /* this browser keeps no notes */ } }
@@ -2028,7 +2028,7 @@ function mergeItems(fresh) {
   const used = new Set(), added = [], t = Date.now();
   for (const it of fresh) {
     const m = o.items.find(x => !used.has(x.id) && same(x, it));
-    if (m) { used.add(m.id); if (it.perLb) m.perLb = true; continue; }
+    if (m) { used.add(m.id); if (it.perLb) m.perLb = true; if (it.qty) m.qty = it.qty; continue; }
     const n = { ...it, added: t }; o.items.push(n); added.push(n);
   }
   return added;
@@ -2278,12 +2278,14 @@ function parseOrder(lines, badges = []) {
     if (l.price) {
       const perLb = PER_LB.test([l.t, ...(l.alt || [])].join(' '));          // "$0.5/lb": sold by weight, weighed at the scale
       if (open && perLb && items.length) items[items.length - 1].perLb = true;
+      const qm = QTY_RE.exec([l.t, ...(l.alt || [])].join(' ')), qty = qm ? +qm[1].replace(/[Il]/g, '1').replace(/S/g, '5').replace(/Z/g, '2').replace(/[Oo]/g, '0') || 0 : 0;   // "$3.82 qty 2"
+      if (open && qty > 1 && items.length) items[items.length - 1].qty = qty;
       // an item whose aisle line couldn't be read at all: keep it, flagged, rather than dropping it
       // When Spark doesn't know where an item is, its card has no aisle line at all, just the name and the price (the
       // item screen says "Item location unavailable"). So: nothing between the name and the price that looks like an
       // aisle line means no location; something that does means the reader couldn't make it out. (The banner "Some
       // location pins are unavailable" says nothing about one item: it also shows for painted ones like GR and FT.)
-      if (!open) { const name = nameOf(since, l.y), na = since.some(x => /location\s*unavailable/i.test(x.t)) || !since.some(aisleish); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(perLb ? { perLb: true } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
+      if (!open) { const name = nameOf(since, l.y), na = since.some(x => /location\s*unavailable/i.test(x.t)) || !since.some(aisleish); if (name) items.push({ id: id(), name, code: '', sec: 1, im: l.grp, y: l.y, ...(since.some(x => /perish/i.test(x.t)) ? { cold: true } : {}), ...(perLb ? { perLb: true } : {}), ...(qty > 1 ? { qty } : {}), ...(na ? { noloc: true } : { check: "aisle line couldn't be read" }) }); }
       since = []; open = false; continue;
     }
     since.push(l);
@@ -2309,6 +2311,7 @@ function mergeShots(items) {
     const m = { ...a };
     if (b.name.length > a.name.length) m.name = b.name;
     if (b.perLb) m.perLb = true;
+    if (b.qty && !a.qty) m.qty = b.qty;
     return m;
   };
   const shots = []; for (const it of items) (shots[it.im] = shots[it.im] || []).push(it);
@@ -2380,7 +2383,7 @@ function logEvent(e, extra = {}) {
   const L = o.log, t = Date.now();
   L.events.push({ t, e, ...extra });
   if (L.events.length > 500) L.events.splice(0, L.events.length - 500);
-  L.items = o.items.map(it => ({ id: it.id, name: it.name || '', code: it.code || '', sec: it.sec, ...(it.cold ? { cold: 1 } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.added ? { added: it.added } : {}), ...(it.perLb ? { perLb: 1 } : {}), ...(typeof it.weigh === 'boolean' ? { weigh: it.weigh } : {}) }));
+  L.items = o.items.map(it => ({ id: it.id, name: it.name || '', code: it.code || '', sec: it.sec, ...(it.cold ? { cold: 1 } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.added ? { added: it.added } : {}), ...(it.perLb ? { perLb: 1 } : {}), ...(it.qty > 1 ? { qty: it.qty } : {}), ...(typeof it.under === 'boolean' ? { under: it.under } : {}), ...(typeof it.weigh === 'boolean' ? { weigh: it.weigh } : {}) }));
   L.done = { ...o.done }; L.picked = { ...(o.picked || {}) }; L.flags = JSON.parse(JSON.stringify(o.flags || {})); L.reviewed = !!o.reviewed; L.updated = t;
   if (state.store.name) L.store.name = state.store.name;
   saveOrder(); logPersist();
@@ -2470,7 +2473,7 @@ function showLog(L) {
 function shopAgain(L) {                       // load an old list as a new order (for trying the route again)
   const o = state.order;
   if (o.items.length) logEnd('replaced');
-  Object.assign(o, { items: L.items.map(it => ({ id: newId().slice(0, 9), name: it.name, code: it.code, sec: it.sec, ...(it.cold ? { cold: true } : {}), ...(it.letter ? { letter: it.letter } : {}) })), result: null, done: {}, pins: {}, flags: {}, reviewed: false, reviewing: false, open: null, note: '', stale: false, cameIn: -1 });
+  Object.assign(o, { items: L.items.map(it => ({ id: newId().slice(0, 9), name: it.name, code: it.code, sec: it.sec, ...(it.cold ? { cold: true } : {}), ...(it.letter ? { letter: it.letter } : {}), ...(it.perLb ? { perLb: true } : {}), ...(it.qty > 1 ? { qty: it.qty } : {}), ...(typeof it.under === 'boolean' ? { under: it.under } : {}) })), result: null, done: {}, pins: {}, flags: {}, reviewed: false, reviewing: false, open: null, note: '', stale: false, cameIn: -1 });
   logStart('again'); o.log.from = L.id; logEvent('read', { n: o.items.length, again: L.id });
   renderAll(); flash('Loaded. Find the route when ready.');
 }
@@ -2958,6 +2961,125 @@ const sideNames = (pts, word) => {
   order.forEach((i, k) => { names[i] = tags ? tags[k] + word : `${word} ${k + 1}`; });
   return names.map(t => t.charAt(0).toUpperCase() + t.slice(1));
 };
+// ---------- cart space ----------
+// A rough size for each item, from its Spark name and qty: a size in the name (fl oz, gallon, oz, lb, count) turned into
+// liters by how much room that kind of product takes a gram; else a typical size for the kind; else a default. Rough is
+// enough: it only has to rank a batch's orders (child seat, hand basket, cart) and spot what goes under the cart.
+const VOL_FIX = [[/(\d)\s*[0O]z\b/gi, '$1 oz'], [/(\d)\s+02\b/g, '$1 oz'], [/(\d+\.\d)02\b/g, '$1 oz'], [/\bF[Il1|]\.?\s*[O0]z\b/gi, 'fl oz'],
+  [/(\d)\s*(?:[Il1|]b|lIb)s?\b/gi, '$1 lb'], [/\b1b\b/gi, '1 lb']];        // OCR slips: "13.7 0z", "14 02", "12 FI Oz", "1b"
+// milliliters of cart one gram takes, packaging and air included: the first that fits wins
+const VOL_DENSITY = [[/\bmix\b|pancake|muffin & quick bread/, 2.5, 'baking mix'], [/baking chips|chocolate chips|morsels/, 3, 'baking chips'],
+  [/chips|crisps|puffs|popcorn|pretzel/, 9, 'chips'], [/cereal|granola/, 9, 'cereal'], [/egg noodle/, 7, 'egg noodles'],
+  [/cracker|flatbread/, 6, 'crackers'], [/bread|buns|bagel|loaf|tortillas/, 6, 'bread'], [/whipped|topping/, 2.4, 'whipped topping'],
+  [/snack cake|cookies|muffin(?! &| mix)|donut/, 4, 'bakery'], [/fries|fried potatoes|tots/, 3, 'frozen fries'],
+  [s => /frozen/.test(s) && /peas|corn\b(?! dog)|vegetables|veggies|broccoli|green beans/.test(s), 1.8, 'frozen vegetables'],
+  [/corn dog|frozen|ice cream|shrimp/, 2.4, 'frozen'], [/rice/, 2.5, 'rice'], [/almonds|pistachio|nuts|peanuts|cashew|walnut|pecan/, 2.4, 'nuts'],
+  [/candy|chocolate|gummy|gummies|lollipop|caramel|truffle|treat pack|cocoa/, 3, 'candy'], [/cheese|brie|gouda|cheddar|mozzarella/, 1.5, 'cheese'],
+  [/butter/, 1.4, 'butter'], [/gravy|sauce|salsa|ketchup|dressing|syrup/, 1.3, 'sauce'], [/ground beef|chub|sausage roll/, 1.2, 'ground meat'],
+  [/beef|chicken|pork|sausage|bacon|\bham\b|turkey|steak|roast/, 1.8, 'meat'],
+  [/clamshell|container|strawberr|blueberr|blackberr|raspberr|grapes|tomatoes/, 2.8, 'berries'],
+  [/potatoes|onions|oranges|mandarin|apples|carrots|lemons|limes|\bbag\b/, 2, 'produce bag'],
+  [/\bcan\b|\bjar\b|bottle|condensed|evaporated|\boil\b|milk|cream|juice|soda|water|kefir|yogurt|\btub\b|hominy|soup|beans/, 1.3, 'can, jar or bottle']];
+const VOL_EACH = { watermelon: 9, cantaloupe: 3, pineapple: 3.5, cauliflower: 2.5, cabbage: 2.5, lettuce: 2, celery: 1.5, broccoli: 1.2,
+  cucumber: 0.4, zucchini: 0.4, mango: 0.4, avocado: 0.25, banana: 0.3, potato: 0.35, pepper: 0.35, orange: 0.3, peach: 0.3, apple: 0.35,
+  onion: 0.3, tomato: 0.2, lemon: 0.15, lime: 0.1, kiwi: 0.1, jalapeno: 0.05 };      // liters for one sold by the each, longest names first
+const VOL_COUNT = [[/eggs/, 0.12], [/cups/, 0.06], [/cutlery|plastic (?:forks|spoons|knives)|forks|knives/, 0.012], [/sticks/, 0.004], [/bags/, 0.004],
+  [/balls/, 0.05], [/candy canes|lollipop/, 0.03], [/pouches|packets/, 0.03], [/rolls/, 1], [/diapers/, 0.15], [/wipes/, 0.01]];   // liters each
+const VOL_TYPICAL = [[/spiral|bone-in.*ham/, 4.5, 'spiral ham'], [/energy drink|soda|\bdrink\b/, 0.4, 'drink'], [/lego|building toy|\btoy/, 2.5, 'toy'],
+  [/canister|storage/, 4, 'storage container'], [/bow|sticker|ornament|ribbon/, 1.5, 'gift trim'], [/file\b|nail|tweezer/, 0.15, 'small tool'],
+  [/cream cheese/, 0.35, 'cream cheese'], [/deli|sliced/, 0.6, 'deli pack'], [/cocoa/, 0.6, 'cocoa'], [/snack cakes|family pack/, 1.8, 'snack cakes'],
+  [/sausage/, 0.6, 'sausage'], [/chocolate|candy/, 0.3, 'candy'], [/cheese/, 0.35, 'cheese']];   // no size in the name (cut off, or never there)
+const qtyOf = it => Math.max(1, Math.round(+it.qty || 1));
+function spaceOf(name, qty = 1) {                 // liters for qty of an item, and how that was worked out
+  let s = String(name || '');
+  for (const [a, b] of VOL_FIX) s = s.replace(a, b);
+  const low = s.toLowerCase(), q = Math.max(1, qty), n = x => parseFloat(x);
+  if (/\beach\b|\bbulk\b/.test(low) && !/\d\s*(oz|lb)/.test(low)) {
+    const k = Object.keys(VOL_EACH).find(x => low.includes(x));
+    if (k) return { L: VOL_EACH[k] * q, how: `${q} ${k}${q > 1 ? 's' : ''}` };
+  }
+  // "16.9 fl oz, 24 count" or "12 fl oz, 12 pack" is a case of 24 or 12; a size in fl oz is always one bottle or can
+  const pack = /(\d+)\s*(?:pack|pk|count|ct)\b/.exec(low);
+  let m = /(\d+(?:\.\d+)?)\s*fl\.?\s*oz/.exec(low);
+  if (m) { const k = pack ? Math.max(1, +pack[1]) : 1; return { L: n(m[1]) * 29.57 * k * 1.15 / 1000 * q, how: `${m[1]} fl oz${k > 1 ? ' × ' + k : ''}` }; }
+  if (/half gallon/.test(low)) return { L: 2.3 * q, how: 'half gallon' };
+  if (/\bgallon\b/.test(low)) return { L: 4.7 * q, how: 'gallon jug' };
+  m = /(\d+(?:\.\d+)?)\s*cups?\b/.exec(low);
+  if (m && /canister|container|storage/.test(low)) return { L: n(m[1]) * 0.237 * 1.15 * q, how: `holds ${m[1]} cups` };
+  let g = null, how = '';
+  m = /(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?\s*lbs?\b/.exec(low);
+  if (m) { const lb = m[2] ? (n(m[1]) + n(m[2])) / 2 : n(m[1]); g = lb * 453.6; how = `${+lb.toFixed(2)} lb`; }
+  else if ((m = /(\d+(?:\.\d+)?)\s*(?:oz|ounce)s?\b/.exec(low)) && !/cups/.test(low)) { g = n(m[1]) * 28.35; how = `${m[1]} oz`; }
+  if (g != null) {
+    const d = VOL_DENSITY.find(([t]) => typeof t === 'function' ? t(low) : t.test(low));
+    return d ? { L: g * d[1] / 1000 * q, how: `${how} of ${d[2]}` } : { L: g * 2.5 / 1000 * q, how };
+  }
+  m = /(\d+)\s*(?:count|ct|pouches|rolls|pack|pk)\b/.exec(low);
+  if (m) { const c = VOL_COUNT.find(([t]) => t.test(low)); if (c) return { L: +m[1] * c[1] * q, how: `${m[1]} count` }; }
+  const t = VOL_TYPICAL.find(([x]) => x.test(low));
+  return t ? { L: t[1] * q, how: `no size, a typical ${t[2]}` } : { L: q, how: 'no size, guessed' };
+}
+// under the cart: a case of water, litter, a 20 lb bag, anything as big as half a hand basket; or your call, remembered for that product
+function underOf(it) {
+  if (typeof it.under === 'boolean') return it.under;
+  const w = (settings.underNames || {})[nameKey(it.name)];
+  if (typeof w === 'boolean') return w;
+  const low = String(it.name || '').toLowerCase(), lb = /(\d+(?:\.\d+)?)\s*lbs?\b/.exec(low), sp = spaceOf(it.name, 1);
+  return sp.L >= 12 || (!!lb && +lb[1] >= 15) || /case of|24 pack|32 pack|35 pack|litter|dog food|cat food.*\d+\s*lb|water.*\d+\s*pack/.test(low);
+}
+function setUnder(it, v) {
+  it.under = v; const k = nameKey(it.name);
+  if (!k) return;
+  const w = { ...(settings.underNames || {}) }; delete w[k]; w[k] = v;
+  const ks = Object.keys(w); for (const x of ks.slice(0, Math.max(0, ks.length - 400))) delete w[x];
+  settings.underNames = w; saveSettings();
+}
+// A batch's orders by size, smallest first, with where each goes: two or three orders take the child seat, a hand basket
+// and the cart in that order; two about the same size take seat and basket, and cart. A hand basket holds about 24 L.
+const SEAT_L = 20, BASKET_L = 24;
+function cartPlan() {
+  const o = state.order, letters = [...new Set(o.items.map(it => it.letter).filter(Boolean))], by = new Map(), under = [];
+  for (const it of o.items) {
+    const key = it.letter || (letters.length === 1 ? letters[0] : ''), sp = spaceOf(it.name, qtyOf(it)), big = underOf(it);
+    const g = by.get(key) || by.set(key, { letter: key, liters: 0, inCart: 0, lines: 0, units: 0 }).get(key);
+    g.liters += sp.L; g.lines++; g.units += qtyOf(it);
+    if (big) under.push({ it, letter: key }); else g.inCart += sp.L;
+  }
+  const orders = [...by.values()].filter(g => g.letter).sort((a, b) => a.inCart - b.inCart), k = orders.length;
+  const put = (g, spot, tag, warn) => Object.assign(g, { spot, tag, warn: warn || '' });
+  // the smaller of two takes the seat, with a basket if it won't fit; too big for both, the two split the cart
+  const split = 'Cart, kept apart (one at the front, one at the back)';
+  if (k === 2) {
+    const [s, l] = orders;
+    if (s.inCart <= SEAT_L) { put(s, 'Child seat', 'seat'); put(l, 'Cart', 'cart'); }
+    else if (s.inCart <= SEAT_L + BASKET_L) { put(s, 'Child seat and a hand basket', 'seat + basket'); put(l, 'Cart', 'cart'); }
+    else { put(s, split, 'cart, split'); put(l, split, 'cart, split'); }
+  } else if (k >= 3) {
+    put(orders[0], 'Child seat', 'seat', orders[0].inCart > SEAT_L ? 'may not fit' : '');
+    if (orders[1].inCart <= 2 * BASKET_L) put(orders[1], 'Hand basket', 'basket', orders[1].inCart > BASKET_L ? 'may need a second basket' : '');
+    else put(orders[1], 'Cart, shared', 'cart, shared');
+    orders.slice(2).forEach(g => put(g, k > 3 || orders[1].tag !== 'basket' ? 'Cart, shared' : 'Cart', k > 3 || orders[1].tag !== 'basket' ? 'cart, shared' : 'cart'));
+  } else orders.forEach(g => put(g, 'Cart', 'cart'));
+  return { orders, under, loose: letters.length >= 2 ? by.get('') || null : null, total: [...by.values()].reduce((a, g) => a + g.liters, 0) };
+}
+const litersTxt = L => L < 10 ? L.toFixed(1) : String(Math.round(L));
+function cartCard(r) {                            // where each order of a batch goes, and what goes under the cart
+  const o = state.order;
+  if (settings.cartPlan === false || !o.items.length) return null;
+  const p = cartPlan();
+  if (p.orders.length < 2 && !p.under.length) return null;
+  const basket = L => L / BASKET_L < 0.15 ? 'a little' : `${(L / BASKET_L).toFixed(1).replace(/\.0$/, '')} basket${L / BASKET_L >= 1.05 ? 's' : ''}`;
+  const body = [p.orders.length >= 2 ? el('ul', { cls: 'cartlist' }, ...p.orders.map(g => el('li', {}, el('span', { cls: 'letter ' + g.letter, text: g.letter }),
+      el('span', {}, el('b', { text: g.spot }), el('span', { cls: 'note', text: ` about ${litersTxt(g.inCart)} L (${basket(g.inCart)}), ${g.lines} item${g.lines === 1 ? '' : 's'}${g.units > g.lines ? `, ${g.units} qty` : ''}${g.warn ? ', ' + g.warn : ''}` }))))) : null,
+    p.loose ? el('p', { cls: 'note bad', text: `${p.loose.lines} item${p.loose.lines === 1 ? ' has' : 's have'} no order letter, so ${p.loose.lines === 1 ? "it isn't" : "they aren't"} counted. Set the letter in the item list.` }) : null,
+    p.under.length ? el('p', { cls: 'under' }, el('b', { text: 'Under the cart: ' }), ...p.under.flatMap(({ it, letter }, i) => [i ? ', ' : '', letter ? el('span', { cls: 'letter ' + letter, text: letter }) : null, ` ${(it.name || 'item').split(',')[0].slice(0, 40)}`])) : null,
+    el('p', { cls: 'note', text: 'Sizes are guesses from the names. Tap Big in the item list to put an item under the cart, or to take it off; it is remembered for that product.' })];
+  if (!r) return el('div', { cls: 'card cartplan' }, el('h3', { text: 'Cart plan' }), ...body);
+  const short = p.orders.length >= 2 ? p.orders.map(g => `${g.letter} ${g.tag}`).join(', ') : `${p.under.length} under the cart`;
+  // open until the first item is checked off, unless you open or close it yourself (opening it fires a toggle too, so only a change counts)
+  const auto = !Object.keys(o.done || {}).length && !Object.keys(o.picked || {}).length, open = o.cartOpen != null ? o.cartOpen : auto;
+  return el('details', { cls: 'cartplan', open: open ? true : undefined, on: { toggle: e => { if (e.target.open !== open) o.cartOpen = e.target.open; } } }, el('summary', { text: `Cart plan: ${short}` }), ...body);
+}
 // ---------- weighing produce together ----------
 // Items priced by the pound get weighed. With Weigh produce together on (Settings), Got it puts one in the cart to weigh
 // later, and the route plans one trip to the scale after the last of them: there each one is weighed and checked off.
@@ -3579,7 +3701,7 @@ function reportData() {
     settings: { ...settings }, store: { name: state.store.name || '', sample: !!state.store.sample, kind: state.marks.kind || 'walmart' },
     what: R.what || '', better: R.better || '', names,
     flags: scrub(o.flags || {}), pins: o.pins || {}, options: { start: o.start, end: o.end, cold: !!o.cold },
-    items: scrub(o.items), done: o.done, picked: o.picked || {}, weighTogether: !!settings.weighTogether, scales: (state.marks.scales || []).length, order, placed,
+    items: scrub(o.items), done: o.done, picked: o.picked || {}, cart: (() => { const p = cartPlan(); return { orders: p.orders.map(g => ({ letter: g.letter, liters: +g.inCart.toFixed(1), units: g.units, spot: g.tag || '' })), under: p.under.map(u => u.it.id) }; })(), weighTogether: !!settings.weighTogether, scales: (state.marks.scales || []).length, order, placed,
     route: r ? { stops: r.stops.map(st => st.kind === 'scale' ? ['scale', ...st.items.map(p => p.it.id)] : st.items.map(p => p.it.id)), start: r.startName, end: r.endName, total: Math.round(r.total), app: isFinite(r.app) ? Math.round(r.app) : null } : null,
   };
 }
@@ -3879,6 +4001,7 @@ function panelShop() {
       left ? el('p', { cls: 'note', text: 'Did the customer add items, or are you somewhere else? Your check marks stay either way.' }) : null,
       left ? el('div', { cls: 'row' }, pick('Update the list', 'btn alt small', true),
         el('button', { cls: 'btn alt small', text: "Replan from where I am", on: { click: () => setMode('here') } })) : null));
+    const cart = cartCard(r); if (cart) out.push(cart);
     if (o.stale) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'The list changed' }), el('p', { text: 'The route still shows the list as it was. Plan the rest again to include the changes.' }),
       el('button', { cls: 'btn go small', text: 'Update the route', on: { click: () => { o.stale = false; reroute(); } } })));
     const list = el('ol', { cls: 'stops' });
@@ -3949,10 +4072,12 @@ function panelShop() {
       el('input', { cls: 'in name', value: it.name, placeholder: 'Item', 'aria-label': 'Item name', on: { change: e => upd('name', e.target.value) } }),
       el('label', { cls: 'mini' }, 'Aisle', el('input', { cls: 'in code' + (onMap ? '' : ' bad'), value: it.code, 'aria-label': 'Aisle', autocapitalize: 'characters', on: { change: e => { upd('code', fixCode(e.target.value)); delete it.read; delete it.check; renderPanel(); } } })),
       el('label', { cls: 'mini' }, 'Section', el('input', { cls: 'in sec', type: 'number', inputmode: 'numeric', min: 1, value: it.sec, 'aria-label': 'Section', on: { change: e => { upd('sec', Math.max(1, +e.target.value || 1)); if (it.check) { delete it.check; saveOrder(); renderPanel(); } } } })),
+      el('label', { cls: 'mini' }, 'Qty', el('input', { cls: 'in qty', type: 'number', inputmode: 'numeric', min: 1, value: qtyOf(it), 'aria-label': 'Quantity', on: { change: e => { const v = Math.max(1, Math.round(+e.target.value || 1)); upd('qty', v); if (v === 1) delete it.qty; saveOrder(); renderPanel(); } } })),
       el('button', { cls: 'chip', 'aria-label': `Order letter: ${it.letter || 'none'}. Tap to change.`, on: { click: () => { upd('letter', nextLetter(it.letter)); if (!it.letter) delete it.letter; renderPanel(); } } }, it.letter ? el('span', { cls: 'letter ' + it.letter, text: it.letter }) : el('span', { text: 'Letter' })),
       el('button', { cls: 'chip', 'aria-pressed': String(!!it.cold), text: 'Cold', on: { click: () => { upd('cold', !it.cold); if (!it.cold) delete it.cold; renderPanel(); } } }),
       settings.weighTogether && (it.perLb || pre(code) === 'AP' || typeof it.weigh === 'boolean' || typeof (settings.weighNames || {})[nameKey(it.name)] === 'boolean')
         ? el('button', { cls: 'chip', 'aria-pressed': String(weighOf(it)), text: 'Weigh', title: 'Weighed at the scale with the other items priced by the pound', on: { click: () => { setWeigh(it, !weighOf(it)); if (!it.weigh && (o.picked || {})[it.id] && !o.done[it.id]) o.done[it.id] = o.picked[it.id]; if (o.result) o.stale = true; logEvent('edit', { what: `weigh of ${it.name || it.code || 'an item'}`, to: it.weigh }); renderPanel(); } } }) : null,
+      settings.cartPlan !== false ? el('button', { cls: 'chip', 'aria-pressed': String(underOf(it)), text: 'Big', title: `Goes under the cart. About ${litersTxt(spaceOf(it.name, qtyOf(it)).L)} L (${spaceOf(it.name, qtyOf(it)).how}).`, on: { click: () => { setUnder(it, !underOf(it)); logEvent('edit', { what: `under the cart: ${it.name || 'item'}`, to: it.under }); saveOrder(); renderPanel(); } } }) : null,
       el('button', { cls: 'rm', text: '×', title: 'Remove', 'aria-label': `Remove ${it.name || 'item'}`, on: { click: () => { o.items = o.items.filter(x => x !== it); if (o.result) o.stale = true; logEvent('remove', { what: `${it.name || 'item'} (${it.code || '?'} section ${it.sec})` }); renderPanel(); draw(); } } }),
       it.added ? el('span', { cls: 'tag new', text: `Added ${clock(it.added)}` }) : null,
       !code ? el('span', { cls: 'note', text: it.noloc ? 'Spark has no location for this item.' : it.guess ? 'No aisle; your best guess on the map is used.' : "No aisle for this item. If Spark shows \"Item location unavailable\" for it, Spark doesn't know either. If Spark has an aisle, type it in." }) : null,
@@ -3965,6 +4090,7 @@ function panelShop() {
   fix.append(el('p', { cls: 'note', text: `${o.readSecs ? `Read in ${o.readSecs} seconds. ` : ''}Check the aisles the reader picked up. A red box means that aisle isn't on this map.` }), rows,
     el('div', { cls: 'row' }, el('button', { cls: 'btn alt small', text: 'Add an item', on: { click: () => { o.items.push({ id: Math.random().toString(36).slice(2, 9), name: '', code: '', sec: 1, ...(r ? { added: Date.now() } : {}) }); if (r) o.stale = true; logEvent('add'); renderPanel(); } } }),
       r ? pick('Update the list', 'btn alt small', true) : null, pick('Read a different order', 'btn alt small'), sampleOrder));
+  if (!r) { const cart = cartCard(null); if (cart) out.push(cart); }
   out.push(fix);
   // route options
   const doorNames = sideNames(m.doors, 'door');
@@ -5440,6 +5566,7 @@ function pageHelp() {
         li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed, and only the app maker sees it. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
         li(b('Produce in order: '), 'At Walmart, the produce tables are done by number (AP1 with AP2, then AP3, AP5…), then the A1 wall, in one go with nothing else in between. The per-pound items are weighed as soon as the last of them is in the cart, even partway through. The route still picks when to do produce and which way along A1 is shorter. Turn it off in Route options or Settings to let the route mix produce in with everything else.'),
         li(b('Weigh produce together: '), "Items Spark prices by the pound (it shows $0.50/lb under them) are weighed at the produce scale. Instead of walking to the scale after each one, Got it puts it in the cart, its tag counts them (Weigh 2/4), and once the last is in, the route goes to the scale: Weighed checks each off in turn. With no scale marked in Doors, you weigh them right after the last one. To change which items get weighed, tap Weigh on an item in the list; that product is remembered. Turn it off in Route options or Settings."),
+        li(b('Cart plan: '), "With a batch of two or more orders, the app guesses how much room each takes from the item names and Spark's qty: sizes like 64 fl oz, 2 lb or 12 count, or a typical size when there's none. The smallest order gets the child seat, the next a hand basket (about 24 liters), the biggest the cart. Two about the same size get the seat with a basket, and the cart. Big items, like a case of water or a 40 lb bag, are listed for under the cart. Tap Big on an item to change that; it's remembered for that product. The guesses are rough, so check them against what you see. Turn it off in Settings."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name. If the map has self-checkout areas, Self-checkout closed right now lets you tap one that is closed today, and the route plans around it.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
         li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
@@ -5478,6 +5605,7 @@ function openSettings() {
       sw('learnSections', 'Learn section counts from orders', "When an order has a higher section number than an aisle is thought to have, that aisle's count goes up to match. It never goes down. End caps (sections 100 and up) are ignored, and a big jump waits for a second order to confirm it.", () => { if (state.order.result) reroute(); }),
       sw('produceLoop', 'Produce in order', 'Walmart produce tables are done by number (AP1, AP2, AP3…), then the A1 wall, in one go with nothing else in between, and items priced by the pound are weighed as soon as the last of them is in the cart. The route still picks when to do produce and which way round A1 is shorter.'),
       sw('weighTogether', 'Weigh produce together', "Items Spark prices by the pound ($0.50/lb) are picked up first, then weighed together in one trip to the scale. Mark the scales in Maps, under Doors. You can still change it for each order, and tap Weigh on an item in the list to change it for that product.", () => setWeighTogether(settings.weighTogether)),
+      sw('cartPlan', 'Cart plan', "For a batch of orders, which goes in the child seat, a hand basket or the cart, and what goes under the cart, guessed from the item names.", () => renderPanel()),
       sw('coldLast', 'Cold items last', "Items Spark tags Perishable come at the end of the route. You can still change it for each order.", () => { if (state.map && !state.order.items.length) state.order.cold = settings.coldLast; }),
       sw('awake', 'Keep the screen on while shopping', 'Only while a route is open in the Shop tab.', keepAwake),
       sw('buzz', 'Buzz when you check an item off', 'A short vibration on phones that have one.')),
@@ -5519,7 +5647,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.5.1';
+const APP_VERSION = '2.6.0';
 loadSettings();
 state.order = blankOrder();
 {
@@ -5545,5 +5673,5 @@ if (swOn) {
 }
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { spaceOf, cartPlan, underOf, setUnder, cartCard, checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
