@@ -3048,12 +3048,11 @@ function cartPlan() {
   const orders = [...by.values()].filter(g => g.letter).sort((a, b) => a.inCart - b.inCart), k = orders.length;
   const put = (g, spot, tag, warn) => Object.assign(g, { spot, tag, warn: warn || '' });
   // the smaller of two takes the seat, with a basket if it won't fit; too big for both, the two split the cart
-  const split = 'Cart, kept apart (one at the front, one at the back)';
   if (k === 2) {
     const [s, l] = orders;
     if (s.inCart <= SEAT_L) { put(s, 'Child seat', 'seat'); put(l, 'Cart', 'cart'); }
     else if (s.inCart <= SEAT_L + BASKET_L) { put(s, 'Child seat and a hand basket', 'seat + basket'); put(l, 'Cart', 'cart'); }
-    else { put(s, split, 'cart, split'); put(l, split, 'cart, split'); }
+    else { put(s, 'Front half of the cart', 'cart front'); put(l, 'Back half of the cart', 'cart back'); }
   } else if (k >= 3) {
     put(orders[0], 'Child seat', 'seat', orders[0].inCart > SEAT_L ? 'may not fit' : '');
     if (orders[1].inCart <= 2 * BASKET_L) put(orders[1], 'Hand basket', 'basket', orders[1].inCart > BASKET_L ? 'may need a second basket' : '');
@@ -3062,6 +3061,27 @@ function cartPlan() {
   } else orders.forEach(g => put(g, 'Cart', 'cart'));
   return { orders, under, loose: letters.length >= 2 ? by.get('') || null : null, total: [...by.values()].reduce((a, g) => a + g.liters, 0) };
 }
+// Where an item goes as you pick it up, from the cart plan: under the cart, or its order's spot when a batch has two or
+// more orders. One plan per render of the bar or the stops (cartSpots), looked up by item (spotOf).
+const SPOT_SHORT = { seat: 'Seat', 'seat + basket': 'Seat + basket', basket: 'Basket', cart: 'Cart', 'cart, shared': 'Cart', 'cart front': 'Cart front', 'cart back': 'Cart back' };
+function cartSpots() {
+  const m = new Map();
+  if (settings.cartPlan === false || !state.order.items.length) return m;
+  const p = cartPlan(), letter = new Map(p.orders.map(g => [g.letter, g]));
+  for (const it of state.order.items) {
+    if (p.under.some(u => u.it === it)) { m.set(it.id, { short: 'Under cart', kind: 'under' }); continue; }
+    const g = p.orders.length >= 2 && letter.get(it.letter);
+    if (g && g.tag) m.set(it.id, { short: SPOT_SHORT[g.tag] || g.tag, kind: g.tag.split(/[ ,+]/)[0] });
+  }
+  return m;
+}
+// the order letter with its spot in one chip ("A Seat", "C Under cart"), so it fits the sliver next to the item's name
+const orderChip = (spots, it) => {
+  const s = spots.get(it.id);
+  if (!it.letter && !s) return null;
+  return el('span', { cls: `letter ${it.letter || 'none'}${s ? ' spotted' : ''}`, title: `${it.letter ? 'Order ' + it.letter : 'This item'}${s ? (s.kind === 'under' ? ': under the cart' : ': ' + s.short.toLowerCase()) : ''}` },
+    it.letter ? el('b', { text: it.letter }) : null, s ? el('span', { cls: 'sp', text: s.short }) : null);
+};
 const litersTxt = L => L < 10 ? L.toFixed(1) : String(Math.round(L));
 function cartCard(r) {                            // where each order of a batch goes, and what goes under the cart
   const o = state.order;
@@ -3906,9 +3926,11 @@ function renderNextbar() {
         el('button', { cls: 'btn alt', text: 'Close', on: { click: () => { state.barMenu = null; renderNextbar(); } } })));
     return;
   }
+  const spots = cartSpots();
   const item = p => el('span', { cls: 'it1' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null,
-    p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter }) : null,
-    el('span', { cls: 'nm', text: p.it.name || p.code }), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null,
+    // with a spot, the chip goes above a one-line name, so neither crowds the other in the sliver
+    ...(spots.has(p.it.id) ? [el('span', { cls: 'it1col' }, orderChip(spots, p.it), el('span', { cls: 'nm one', text: p.it.name || p.code }))]
+      : [orderChip(spots, p.it), el('span', { cls: 'nm', text: p.it.name || p.code })]), p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null,
     !scale && wTag(p) ? el('span', { cls: 'tag weigh', text: wTag(p) }) : null,
     (o.flags || {})[p.it.id] ? el('span', { cls: 'tag flag', text: 'Review' }) : null);
   const sec = cur.it.sec;
@@ -3921,7 +3943,8 @@ function renderNextbar() {
     const c = el('canvas', { cls: 'gl', role: 'img', 'aria-label': scale ? `Map around the ${st.label === 'Scale' ? 'scale' : 'spot to weigh'}` : `Map around ${cur.code}, section ${sec}` });
     nb.append(prog, el('div', { cls: 'glwrap' }, c,
         el('span', { cls: 'gllabel' }, el('span', { cls: 'glnum', text: `${k + 1}/${n}` }), el('b', { text: scale ? st.label : cur.code || 'Guess' }), el('span', { text: scale ? whereTxt : !cur.code ? 'no location' : sec >= 100 ? 'end cap' : `section ${sec}` })),
-        el('span', { cls: 'glname', text: (cur.it.name || '') + (!scale && wTag(cur) ? ` · ${wTag(cur)}` : '') })),
+        el('span', { cls: 'glname' }, orderChip(spots, cur.it),
+          el('span', { text: (cur.it.name || '') + (!scale && wTag(cur) ? ` · ${wTag(cur)}` : '') }))),
       el('div', { cls: 'glside' }, got, el('div', { cls: 'glrow' }, undo, dots,
         el('button', { cls: 'iconbtn glclose', 'aria-label': 'Hide the map', title: 'Hide the map', on: { click: () => { settings.glimpse = false; saveSettings(); renderNextbar(); } } }, el('span', { 'aria-hidden': 'true', text: '✕' })))));
     requestAnimationFrame(() => drawGlimpse(c, st, scale ? { ...cur, geo: null, x: st.x, y: st.y, tag: 'Scale' } : cur));
@@ -4011,7 +4034,7 @@ function panelShop() {
     const cart = cartCard(r); if (cart) out.push(cart);
     if (o.stale) out.push(el('div', { cls: 'card warn' }, el('b', { text: 'The list changed' }), el('p', { text: 'The route still shows the list as it was. Plan the rest again to include the changes.' }),
       el('button', { cls: 'btn go small', text: 'Update the route', on: { click: () => { o.stale = false; reroute(); } } })));
-    const list = el('ol', { cls: 'stops' });
+    const list = el('ol', { cls: 'stops' }), spots = cartSpots();
     r.stops.forEach((st, k) => {
       const key = stopKey(st), done = stopDone(st), open = o.open === key, pinned = st.items.map(p => o.pins[p.it.id]).find(Boolean);
       const setPin = v => { for (const p of st.items) { if (v) o.pins[p.it.id] = v; else delete o.pins[p.it.id]; } logEvent('pin', { what: `${v === 'first' ? 'Do first' : v === 'last' ? 'Save for the end' : 'Unpinned'}: ${stopWhere(st)}` }); reroute(); };
@@ -4020,7 +4043,7 @@ function panelShop() {
         el('button', { cls: 'stopmain', 'aria-pressed': String(done), 'aria-label': `Stop ${k + 1}, ${stopWhere(st)}. ${done ? 'Checked off. Tap to undo.' : 'Tap to check off.'}`, on: { click: () => markStop(st, !done) } },
           el('span', { cls: 'num', text: done ? '✓' : String(k + 1) }),
           el('span', { cls: 'grow' }, el('b', { text: stopWhere(st) }),
-            ...st.items.map(p => el('span', { cls: 'item' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null, p.it.letter ? el('span', { cls: 'letter ' + p.it.letter, text: p.it.letter, title: `Order ${p.it.letter}` }) : null,
+            ...st.items.map(p => el('span', { cls: 'item' }, p.it.img ? el('img', { cls: 'thumb', src: p.it.img, alt: '' }) : null, orderChip(spots, p.it),
               el('span', { cls: 'nm', text: `${p.it.name || p.code}${st.items.length > 1 && p.it.sec !== st.items[0].it.sec ? ` (section ${p.it.sec})` : ''}` }),
               p.it.cold ? el('span', { cls: 'tag cold', text: 'Cold' }) : null, p.it.added ? el('span', { cls: 'tag new', text: 'New' }) : null,
               st.kind === 'scale' ? (o.done[p.it.id] ? el('span', { cls: 'tag', text: 'Weighed' }) : null) : inCart(st, p) && !o.done[p.it.id] ? el('span', { cls: 'tag weigh', text: 'In the cart to weigh' }) : weighs(p.it) && !o.done[p.it.id] ? el('span', { cls: 'tag weigh', text: 'Weigh later' }) : null)),
@@ -5573,7 +5596,7 @@ function pageHelp() {
         li(b('Send a report '), "from the review if a fix doesn't cover it or you have an idea. You write what happened and what would be better, then tap Email the report: your email app opens with the file attached and your words filled in, and the address (ShopBetter.ForStrangers@gmail.com) is copied to paste into To. No account needed, and only the app maker sees it. The file holds the map, this order's aisles and sections, the routes and check times. Item names and photos go only if you tick the box."),
         li(b('Produce in order: '), 'At Walmart, the produce tables are done by number (AP1 with AP2, then AP3, AP5…), then the A1 wall, in one go with nothing else in between. The per-pound items are weighed as soon as the last of them is in the cart, even partway through. The route still picks when to do produce and which way along A1 is shorter. Turn it off in Route options or Settings to let the route mix produce in with everything else.'),
         li(b('Weigh produce together: '), "Items Spark prices by the pound (it shows $0.50/lb under them) are weighed at the produce scale. Instead of walking to the scale after each one, Got it puts it in the cart, its tag counts them (Weigh 2/4), and once the last is in, the route goes to the scale: Weighed checks each off in turn. With no scale marked in Doors, you weigh them right after the last one. To change which items get weighed, tap Weigh on an item in the list; that product is remembered. Turn it off in Route options or Settings."),
-        li(b('Cart plan: '), "With a batch of two or more orders, the app guesses how much room each takes from the item names and Spark's qty: sizes like 64 fl oz, 2 lb or 12 count, or a typical size when there's none. The smallest order gets the child seat, the next a hand basket (about 24 liters), the biggest the cart. Two about the same size get the seat with a basket, and the cart. Big items, like a case of water or a 40 lb bag, are listed for under the cart. Tap Big on an item to change that; it's remembered for that product. The guesses are rough, so check them against what you see. Turn it off in Settings."),
+        li(b('Cart plan: '), "With a batch of two or more orders, the app guesses how much room each takes from the item names and Spark's qty: sizes like 64 fl oz, 2 lb or 12 count, or a typical size when there's none. The smallest order gets the child seat, the next a hand basket (about 24 liters), the biggest the cart. Two about the same size get the seat with a basket, and the cart. Big items, like a case of water or a 40 lb bag, are listed for under the cart. Tap Big on an item to change that; it's remembered for that product. As you shop, the bar shows each item's order letter with where it goes, like A Seat or C Under cart. The guesses are rough, so check them against what you see. Turn it off in Settings."),
         li(b('Route options: '), 'Cold items last keeps items tagged Perishable for the end (change the default in Settings). Start at picks a door, or the best one for this order. End at picks the door you leave by: the one you came in, any door (whichever makes the walk shortest, handy if you park between doors; make it the default in Settings), or one you name. If the map has self-checkout areas, Self-checkout closed right now lets you tap one that is closed today, and the route plans around it.'),
         li(b('During the order: '), 'If the customer adds items, screenshot the list in Spark again and tap Update the list. Items already on your list keep their check marks, new ones are marked New, and the rest of the route is planned again from the last stop you checked off. Replan from where I am does the same from a spot you tap on the map. Changing an item by hand marks the route out of date until you tap Update the route.'),
         li(b('Past orders: '), 'Every order is kept on this phone with its route and the time each stop was checked off. Find them at the bottom of the Shop tab. Save all as a file to back them up or send them to someone.')),
@@ -5654,7 +5677,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', keepAwake);
 
 // ---------- start ----------
-const APP_VERSION = '2.6.1';
+const APP_VERSION = '2.6.2';
 loadSettings();
 state.order = blankOrder();
 {
@@ -5680,5 +5703,5 @@ if (swOn) {
 }
 setTimeout(warmOffline, 1200);
 addEventListener('online', () => { if (offline.state !== 'ready') warmOffline(); });
-window.__sfs = { weighOf, spaceOf, cartPlan, underOf, setUnder, cartCard, checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
+window.__sfs = { cartSpots, weighOf, spaceOf, cartPlan, underOf, setUnder, cartCard, checkoutTime, fillAt, openEdges, addRoom, composeMap, shiftAll, floorColor, zonePath, zoneSpots, mapStamp, readerLines, drawGlimpse, zoneKey, displayPalette, zoneColor, buildReport, reportText, logStart, findRoute, quickAddAisle, markItem, finishOrder, saveOrder, orderStats, stepDone, displayCounts, backPairs, shelfRectOf, pixelLink, samsLettering, samsLabels, samsSpot, samsTidy, pxPerFoot, unboxed, turnedLeft, readSams, isSams, wallGaps, unlList, centerOn, toScreen, addCodeAt, readCode, mergeItems, secInfo, secCountFor, learnSections, secDialog, findSeams, paintSeams, cleanSeams, offline, warmOffline, unlabeledShelves, shelfPitch, sectionPx, ASK_LEN, groupLen, sectionAsks, zoneStrips, walkPath, walkFrom, snapCell, state, DB, settings, openStore, closeStore, importText, listStores, getStoreList: () => storeList, serialize, mapFileFor, saveStore, renderAll, setTab, go, findBadges, mapDataUrl: () => mapCanvas().toDataURL('image/png'), stitch, codeTable, detectBlocks, parseOrder, placeItems, getWalkGrid, bestOrder, findRoute, cleanButtons, regroup, measureShelves, blockRect, detectLayout, findLayouts, removePins, findCuts, bandRect, maskRects, bandCanvas, getOcr, readWords, scaled, flatten, codesFromWords, uniqueClean, ocr: () => [ocrB, ocrF] };   // for testing
 }
